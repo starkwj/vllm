@@ -65,6 +65,7 @@ from .model import (
     prepare_mega_gate_routing_metadata,
 )
 from .ops.fused_markov import FusedMarkovSampler, greedy_markov_vocab_parallel
+from .ops.mhc import supports_mhc_overlap
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
@@ -128,6 +129,9 @@ class DSparkDeepseekV4Model(nn.Module):
         run_gemm_rs = maybe_init_gemm_rs(
             current_vllm_config, self.use_sequence_parallel
         )
+        mhc_stream = (
+            torch.cuda.Stream() if supports_mhc_overlap(current_vllm_config) else None
+        )
         self.layers = nn.ModuleList(
             [
                 DeepseekV4DecoderLayer(
@@ -135,6 +139,7 @@ class DSparkDeepseekV4Model(nn.Module):
                     prefix=maybe_prefix(prefix, f"layers.{self.num_hidden_layers + i}"),
                     topk_indices_buffer=self.topk_indices_buffer,
                     run_gemm_rs=run_gemm_rs,
+                    mhc_stream=mhc_stream,
                     is_dspark_draft=True,
                 )
                 for i in range(self.num_dspark_layers)

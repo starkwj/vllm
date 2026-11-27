@@ -561,12 +561,13 @@ def test_deepseek_v41_decoder_mixes_match_torch(
     entry, mhc_mode, monkeypatch, default_vllm_config
 ):
     """Preserve carried pre-mixes and Engram ordering at every decoder entry."""
-    from vllm.models.deepseek_v41.nvidia.ops.mhc import MHC_OVERLAP_MAX_TOKENS
+    from vllm.models.deepseek_v41.nvidia.ops.mhc import mhc_overlap_max_tokens
 
-    num_tokens = MHC_OVERLAP_MAX_TOKENS + 1 if mhc_mode == "large_batch" else 3
+    num_tokens = mhc_overlap_max_tokens() + 1 if mhc_mode == "large_batch" else 3
     set_random_seed(0)
     decoder = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
     nn.Module.__init__(decoder)
+    decoder.hidden_size = 5120
     decoder.hc_mult = 4
     decoder.hc_sinkhorn_iters = 20
     decoder.hc_eps = 1e-6
@@ -578,11 +579,13 @@ def test_deepseek_v41_decoder_mixes_match_torch(
     if mhc_mode != "disabled":
         from vllm.utils.deep_gemm import is_deep_gemm_supported
 
-        if (
-            not current_platform.is_device_capability_family(100)
-            or not is_deep_gemm_supported()
-        ):
-            pytest.skip("SM100 DeepGEMM required for overlap")
+        sm100_ok = (
+            current_platform.is_device_capability_family(100)
+            and is_deep_gemm_supported()
+        )
+        sm80_ok = current_platform.is_device_capability(80)
+        if not (sm100_ok or sm80_ok):
+            pytest.skip("SM80 or SM100 DeepGEMM required for overlap")
         decoder.mhc_stream = torch.cuda.Stream()
     if mhc_mode in ("eager", "piecewise", "large_batch"):
 

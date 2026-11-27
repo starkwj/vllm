@@ -117,10 +117,12 @@ from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     hc_expand,
     init_mhc_all_reduce,
+    mhc_overlap_max_tokens,
     mhc_pre_delayed_overlap,
     mhc_shifted_post_pre,
     supports_mhc_all_reduce,
     supports_mhc_overlap,
+    warmup_sm80_mhc_overlap,
 )
 from .specialized_decode import specialized_decode_config
 
@@ -425,10 +427,17 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hc_post_alpha = 2.0
         if vllm_config.kernel_config.enable_jit_warmup and current_platform.is_cuda():
             from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+                _HC_PRENORM_GEMM_TILELANG_KERNEL,
                 mhc_delayed_sm80_prenorm_config,
                 mhc_fused_post_pre_splits,
+                mhc_overlap_sm80_prenorm_config,
+            )
+            from vllm.model_executor.kernels.mhc.triton import (
+                MHC_POST_COLLAPSE_STAGE1_KERNEL,
+                MHC_POST_COLLAPSE_STAGE2_KERNEL,
             )
             from vllm.model_executor.kernels.mhc.warmup import MHC_PRE_NORM_KERNEL
+            from vllm.utils.deep_gemm import is_deep_gemm_supported
 
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
             if self.use_sequence_parallel:
@@ -451,6 +460,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 "extra_splits": (
                     *mhc_fused_post_pre_splits(self.hidden_size, self.hc_mult),
                     mhc_delayed_sm80_prenorm_config(self.hidden_size, self.hc_mult)[1],
+                    mhc_overlap_sm80_prenorm_config(self.hidden_size, self.hc_mult)[1],
                 ),
             }
             variants = [
@@ -469,6 +479,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             split_modes = (
                 ("fused", "stats", "input") if mhc_stream is not None else ("fused",)
             )
+            overlap_max_tokens = mhc_overlap_max_tokens()
             for variant in variants:
                 for split_mode in split_modes:
                     MHC_PRE_NORM_KERNEL.register_warmup(
@@ -476,7 +487,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                         max_tokens=(
                             max_tokens
                             if split_mode == "fused"
-                            else min(max_tokens, MHC_OVERLAP_MAX_TOKENS)
+                            else min(max_tokens, overlap_max_tokens)
                         ),
                         hidden_size=self.hidden_size,
                         rms_eps=self.rms_norm_eps,
@@ -488,6 +499,33 @@ class DeepseekV4DecoderLayer(nn.Module):
                         hc_mult=self.hc_mult,
                         **variant,
                     )
+            if mhc_stream is not None and not is_deep_gemm_supported():
+                tile_n, splits, n_thr = mhc_overlap_sm80_prenorm_config(
+                    self.hidden_size, self.hc_mult
+                )
+                mix_hc_dim = (2 + self.hc_mult) * self.hc_mult
+                _HC_PRENORM_GEMM_TILELANG_KERNEL.register_warmup(
+                    vllm_config,
+                    hidden_size=self.hc_mult * self.hidden_size,
+                    hc_mult=1,
+                    n_out=mix_hc_dim,
+                    tile_n=tile_n,
+                    n_thr=n_thr,
+                    n_splits=splits,
+                )
+                _HC_PRENORM_GEMM_TILELANG_KERNEL.register_warmup(
+                    vllm_config,
+                    hidden_size=self.hidden_size,
+                    hc_mult=1,
+                    n_out=mix_hc_dim,
+                )
+                MHC_POST_COLLAPSE_STAGE1_KERNEL.register_warmup(
+                    hidden_size=self.hidden_size,
+                )
+                MHC_POST_COLLAPSE_STAGE2_KERNEL.register_warmup(
+                    hidden_size=self.hidden_size,
+                    weight_dtype=self.attn_norm.weight.dtype,
+                )
         mix_hc = (2 + self.hc_mult) * self.hc_mult
         hc_dim = self.hc_mult * self.hidden_size
         self.hc_attn_fn = nn.Parameter(
@@ -558,13 +596,32 @@ class DeepseekV4DecoderLayer(nn.Module):
     ]:
         previous_aux: torch.Tensor | None = None
         mhc_stream = self.mhc_stream
-        if mhc_stream is not None and (
-            in_piecewise_cudagraph()
-            or not 0 < positions.shape[0] <= MHC_OVERLAP_MAX_TOKENS
-            or not torch.cuda.is_current_stream_capturing()
-        ):
-            # Use overlap only in FULL graphs; eager warmup initializes Mega mHC.
-            mhc_stream = None
+        if mhc_stream is not None:
+            is_capturing = torch.cuda.is_current_stream_capturing()
+            if (
+                not is_capturing
+                and current_platform.is_device_capability(80)
+                and self.hc_mult == 4
+                and self.hidden_size % 512 == 0
+            ):
+                warmup_sm80_mhc_overlap(
+                    positions.device,
+                    self.hidden_size,
+                    self.hc_mult,
+                    self.rms_norm_eps,
+                    self.hc_eps,
+                    self.hc_post_alpha,
+                    self.hc_sinkhorn_iters,
+                    self.attn_norm.variance_epsilon,
+                    self.attn_norm.weight.dtype,
+                )
+            if (
+                in_piecewise_cudagraph()
+                or not 0 < positions.shape[0] <= mhc_overlap_max_tokens()
+                or not is_capturing
+            ):
+                # Use overlap only in FULL graphs; eager warmup initializes Mega mHC.
+                mhc_stream = None
         mhc_pre = (
             partial(mhc_pre_delayed_overlap, stream=mhc_stream)
             if mhc_stream is not None

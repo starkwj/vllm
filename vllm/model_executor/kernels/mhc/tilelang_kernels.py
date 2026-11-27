@@ -153,6 +153,23 @@ def mhc_delayed_sm80_prenorm_config(
     return 12, 1, 512
 
 
+@cache
+def mhc_overlap_sm80_prenorm_config(
+    hidden_size: int, hc_mult: int
+) -> tuple[int, int, int]:
+    """Pick (tile_n, n_splits, n_thr) for the SM80 overlapped projection."""
+    if (
+        hidden_size == 5120
+        and hc_mult == 4
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(80)
+    ):
+        # Smaller tiles with 8 K-splits overlap cleanly with Attention/MoE on SM80
+        # and reuse the n_splits=8 stats epilogue specialization.
+        return 4, 8, 128
+    return 12, 1, 512
+
+
 @tilelang_jit
 def mhc_pre_big_fuse_tilelang(
     gemm_out_mul,
@@ -1211,6 +1228,9 @@ class HcPrenormGemmTileLangKernel(
         hidden_size: int,
         hc_mult: int,
         n_out: int,
+        tile_n: int = 12,
+        n_thr: int = 512,
+        n_splits: int = 1,
     ) -> list[CompileKey]:
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         if max_tokens <= 0:
@@ -1227,6 +1247,9 @@ class HcPrenormGemmTileLangKernel(
             hidden_size=hidden_size,
             hc_mult=hc_mult,
             n_out=n_out,
+            tile_n=tile_n,
+            n_thr=n_thr,
+            n_splits=n_splits,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:

@@ -272,6 +272,320 @@ class MHCPostCollapseRMSNormKernel(
 MHC_POST_COLLAPSE_RMS_NORM_KERNEL = MHCPostCollapseRMSNormKernel()
 
 
+@triton.jit
+def _mhc_post_collapse_stage1_kernel(
+    x_ptr,
+    res_ptr,
+    post_ptr,
+    comb_ptr,
+    pre_ptr,
+    res_out_ptr,
+    col_out_ptr,
+    aux_out_ptr,
+    psum_ptr,
+    H: tl.constexpr,
+    SPLIT_H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    WRITE_AUX: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    s = tl.program_id(1)
+    offs = s * BLOCK_H + tl.arange(0, BLOCK_H)
+
+    p0 = tl.load(post_ptr + row * 4 + 0)
+    p1 = tl.load(post_ptr + row * 4 + 1)
+    p2 = tl.load(post_ptr + row * 4 + 2)
+    p3 = tl.load(post_ptr + row * 4 + 3)
+    pr0 = tl.load(pre_ptr + row * 4 + 0)
+    pr1 = tl.load(pre_ptr + row * 4 + 1)
+    pr2 = tl.load(pre_ptr + row * 4 + 2)
+    pr3 = tl.load(pre_ptr + row * 4 + 3)
+
+    cb = comb_ptr + row * 16
+    c00 = tl.load(cb + 0)
+    c01 = tl.load(cb + 1)
+    c02 = tl.load(cb + 2)
+    c03 = tl.load(cb + 3)
+    c10 = tl.load(cb + 4)
+    c11 = tl.load(cb + 5)
+    c12 = tl.load(cb + 6)
+    c13 = tl.load(cb + 7)
+    c20 = tl.load(cb + 8)
+    c21 = tl.load(cb + 9)
+    c22 = tl.load(cb + 10)
+    c23 = tl.load(cb + 11)
+    c30 = tl.load(cb + 12)
+    c31 = tl.load(cb + 13)
+    c32 = tl.load(cb + 14)
+    c33 = tl.load(cb + 15)
+
+    xv = tl.load(x_ptr + row * H + offs).to(tl.float32)
+    base_r = res_ptr + row * (4 * H) + offs
+    r0 = tl.load(base_r + 0 * H).to(tl.float32)
+    r1 = tl.load(base_r + 1 * H).to(tl.float32)
+    r2 = tl.load(base_r + 2 * H).to(tl.float32)
+    r3 = tl.load(base_r + 3 * H).to(tl.float32)
+
+    nr0 = (p0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3).to(tl.bfloat16)
+    nr1 = (p1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3).to(tl.bfloat16)
+    nr2 = (p2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3).to(tl.bfloat16)
+    nr3 = (p3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3).to(tl.bfloat16)
+
+    base_o = res_out_ptr + row * (4 * H) + offs
+    tl.store(base_o + 0 * H, nr0)
+    tl.store(base_o + 1 * H, nr1)
+    tl.store(base_o + 2 * H, nr2)
+    tl.store(base_o + 3 * H, nr3)
+
+    f0 = nr0.to(tl.float32)
+    f1 = nr1.to(tl.float32)
+    f2 = nr2.to(tl.float32)
+    f3 = nr3.to(tl.float32)
+    if WRITE_AUX:
+        tl.store(
+            aux_out_ptr + row * H + offs,
+            ((f0 + f1 + f2 + f3) * 0.25).to(tl.bfloat16),
+        )
+
+    col = (pr0 * f0 + pr1 * f1 + pr2 * f2 + pr3 * f3).to(tl.bfloat16)
+    tl.store(col_out_ptr + row * H + offs, col)
+    cf = col.to(tl.float32)
+    tl.store(psum_ptr + row * SPLIT_H + s, tl.sum(cf * cf, axis=0))
+
+
+@triton.jit
+def _mhc_post_collapse_stage2_kernel(
+    col_ptr,
+    nw_ptr,
+    psum_ptr,
+    out_ptr,
+    norm_eps,
+    H: tl.constexpr,
+    SPLIT_H: tl.constexpr,
+    SPLIT_PAD: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    s = tl.program_id(1)
+    soffs = tl.arange(0, SPLIT_PAD)
+    ps = tl.load(psum_ptr + row * SPLIT_H + soffs, mask=soffs < SPLIT_H, other=0.0)
+    inv_rms = tl.rsqrt(tl.sum(ps, axis=0) / H + norm_eps)
+    offs = s * BLOCK_H + tl.arange(0, BLOCK_H)
+    cf = tl.load(col_ptr + row * H + offs).to(tl.float32)
+    nw = tl.load(nw_ptr + offs).to(tl.float32)
+    tl.store(out_ptr + row * H + offs, (cf * inv_rms * nw).to(tl.bfloat16))
+
+
+def _split_h_block(num_tokens: int) -> int:
+    return 256 if num_tokens <= 16 else 512
+
+
+class MHCPostCollapseStage1Kernel(
+    VllmTritonJitKernel["MHCPostCollapseStage1Kernel.CompileKey"]
+):
+    @dataclass(frozen=True)
+    class CompileKey:
+        hidden_size: int
+        block_h: int
+        write_aux: bool
+
+    kernel = staticmethod(_mhc_post_collapse_stage1_kernel)
+
+    def dispatch(  # type: ignore[override]
+        self, *, hidden_size: int, block_h: int, write_aux: bool
+    ) -> CompileKey:
+        return self.CompileKey(
+            hidden_size=hidden_size,
+            block_h=block_h,
+            write_aux=write_aux,
+        )
+
+    def get_warmup_keys(
+        self, *, hidden_size: int, write_aux_options: tuple[bool, ...] = (False, True)
+    ) -> list[CompileKey]:
+        return [
+            self.dispatch(hidden_size=hidden_size, block_h=bh, write_aux=aux)
+            for bh in (256, 512)
+            if hidden_size % bh == 0
+            for aux in write_aux_options
+        ]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        H = compile_key.hidden_size
+        sh = H // compile_key.block_h
+        return dict(
+            x=TritonWarmupTensor(torch.bfloat16, shape=(1, H)),
+            res=TritonWarmupTensor(torch.bfloat16, shape=(1, 4, H)),
+            post=TritonWarmupTensor(torch.float32, shape=(1, 4)),
+            comb=TritonWarmupTensor(torch.float32, shape=(1, 4, 4)),
+            pre=TritonWarmupTensor(torch.float32, shape=(1, 4)),
+            res_out=TritonWarmupTensor(torch.bfloat16, shape=(1, 4, H)),
+            col_out=TritonWarmupTensor(torch.bfloat16, shape=(1, H)),
+            aux_out=TritonWarmupTensor(torch.bfloat16, shape=(1, H)),
+            psum=TritonWarmupTensor(torch.float32, shape=(1, sh)),
+            block_h=compile_key.block_h,
+            write_aux=compile_key.write_aux,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        x: Tensor,
+        res: Tensor,
+        post: Tensor,
+        comb: Tensor,
+        pre: Tensor,
+        res_out: Tensor,
+        col_out: Tensor,
+        aux_out: Tensor,
+        psum: Tensor,
+        block_h: int,
+        write_aux: bool,
+    ) -> LaunchSpec:
+        H = res.shape[2]
+        split_h = H // block_h
+        return (res.shape[0], split_h), dict(
+            H=H,
+            SPLIT_H=split_h,
+            BLOCK_H=block_h,
+            WRITE_AUX=write_aux,
+            num_warps=4,
+        )
+
+
+class MHCPostCollapseStage2Kernel(
+    VllmTritonJitKernel["MHCPostCollapseStage2Kernel.CompileKey"]
+):
+    @dataclass(frozen=True)
+    class CompileKey:
+        hidden_size: int
+        block_h: int
+        weight_dtype: torch.dtype
+
+    kernel = staticmethod(_mhc_post_collapse_stage2_kernel)
+
+    def dispatch(  # type: ignore[override]
+        self, *, hidden_size: int, block_h: int, weight_dtype: torch.dtype
+    ) -> CompileKey:
+        return self.CompileKey(
+            hidden_size=hidden_size,
+            block_h=block_h,
+            weight_dtype=weight_dtype,
+        )
+
+    def get_warmup_keys(
+        self, *, hidden_size: int, weight_dtype: torch.dtype
+    ) -> list[CompileKey]:
+        return [
+            self.dispatch(
+                hidden_size=hidden_size, block_h=bh, weight_dtype=weight_dtype
+            )
+            for bh in (256, 512)
+            if hidden_size % bh == 0
+        ]
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        H = compile_key.hidden_size
+        sh = H // compile_key.block_h
+        return dict(
+            col=TritonWarmupTensor(torch.bfloat16, shape=(1, H)),
+            nw=TritonWarmupTensor(compile_key.weight_dtype, shape=(H,)),
+            psum=TritonWarmupTensor(torch.float32, shape=(1, sh)),
+            out=TritonWarmupTensor(torch.bfloat16, shape=(1, H)),
+            norm_eps=1e-6,
+            block_h=compile_key.block_h,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        col: Tensor,
+        nw: Tensor,
+        psum: Tensor,
+        out: Tensor,
+        norm_eps: float,
+        block_h: int,
+    ) -> LaunchSpec:
+        H = col.shape[1]
+        split_h = H // block_h
+        return (col.shape[0], split_h), dict(
+            H=H,
+            SPLIT_H=split_h,
+            SPLIT_PAD=next_power_of_2(split_h),
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+
+
+MHC_POST_COLLAPSE_STAGE1_KERNEL = MHCPostCollapseStage1Kernel()
+MHC_POST_COLLAPSE_STAGE2_KERNEL = MHCPostCollapseStage2Kernel()
+
+
+def mhc_post_collapse_stage1_triton(
+    residual: Tensor,
+    sublayer_out: Tensor,
+    post_layer_mix: Tensor,
+    comb_res_mix: Tensor,
+    pre_mix: Tensor,
+    capture_aux: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, int]:
+    """Split-H stage 1 of mHC post + collapse: writes residual, collapsed, psum."""
+    num_tokens, hc_mult, hidden_size = residual.shape
+    assert hc_mult == 4 and residual.dtype == torch.bfloat16
+    block_h = _split_h_block(num_tokens)
+    assert hidden_size % block_h == 0
+    split_h = hidden_size // block_h
+    res_out = torch.empty_like(residual)
+    col_buf = torch.empty(
+        (num_tokens, hidden_size), device=residual.device, dtype=residual.dtype
+    )
+    aux = torch.empty(
+        (num_tokens if capture_aux else 0, hidden_size),
+        device=residual.device,
+        dtype=residual.dtype,
+    )
+    psum = torch.empty(
+        (num_tokens, split_h), device=residual.device, dtype=torch.float32
+    )
+    if num_tokens:
+        MHC_POST_COLLAPSE_STAGE1_KERNEL(
+            sublayer_out.contiguous(),
+            residual.contiguous(),
+            post_layer_mix.contiguous().view(num_tokens, 4),
+            comb_res_mix.contiguous(),
+            pre_mix.contiguous(),
+            res_out,
+            col_buf,
+            aux if capture_aux else col_buf,
+            psum,
+            block_h=block_h,
+            write_aux=capture_aux,
+        )
+    return res_out, col_buf, psum, aux, block_h
+
+
+def mhc_post_collapse_stage2_triton(
+    col_buf: Tensor,
+    norm_weight: Tensor,
+    psum: Tensor,
+    norm_eps: float,
+    block_h: int,
+) -> Tensor:
+    """Split-H stage 2 of mHC post + collapse: applies RMSNorm using stage-1 psum."""
+    num_tokens, hidden_size = col_buf.shape
+    out = torch.empty_like(col_buf)
+    if num_tokens:
+        MHC_POST_COLLAPSE_STAGE2_KERNEL(
+            col_buf,
+            norm_weight,
+            psum,
+            out,
+            norm_eps,
+            block_h=block_h,
+        )
+    return out
+
+
 def mhc_post_collapse_rms_norm_triton(
     residual: Tensor,
     sublayer_out: Tensor,
