@@ -209,13 +209,36 @@ class DeepseekV41TritonSparseMLAAttention(DeepseekV4Attention):
                 swa.token_to_req_indices is not None and swa.is_valid_token is not None
             )
             compressed_cache = self._compressed_kv_cache()
-            compressed_indices, compressed_lens = compute_global_topk_indices_and_lens(
-                self.topk_indices_buffer[:num_tokens],
-                swa.token_to_req_indices,
-                compressed.block_table,
-                compressed.block_size // self.compress_ratio,
-                swa.is_valid_token,
+            topk_cache: (
+                dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] | None
+            ) = getattr(compressed, "_sm80_global_topk_cache", None)
+            if topk_cache is None:
+                topk_cache = {}
+                compressed._sm80_global_topk_cache = topk_cache
+            cache_key: tuple[object, ...] = (
+                id(metadata),
+                self.compressed_cache_prefix,
+                self.index_source_layer_id,
+                self.compress_ratio,
+                self.topk_indices_buffer.data_ptr(),
+                num_tokens,
+                swa.num_decode_tokens,
+                swa.num_prefill_tokens,
             )
+            cached = None if self.indexer is not None else topk_cache.get(cache_key)
+            if cached is not None:
+                compressed_indices, compressed_lens = cached
+            else:
+                compressed_indices, compressed_lens = (
+                    compute_global_topk_indices_and_lens(
+                        self.topk_indices_buffer[:num_tokens],
+                        swa.token_to_req_indices,
+                        compressed.block_table,
+                        compressed.block_size // self.compress_ratio,
+                        swa.is_valid_token,
+                    )
+                )
+                topk_cache[cache_key] = (compressed_indices, compressed_lens)
 
         for is_decode, rows, indices, lens in (
             (
