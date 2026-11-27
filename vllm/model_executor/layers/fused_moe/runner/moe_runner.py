@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
@@ -24,6 +25,9 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
+)
+from vllm.model_executor.layers.fused_moe.experts.marlin_sm80_route_pack import (
+    MAX_SM80_MOE_SUM_SHARED_TOKENS,
 )
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -648,13 +652,51 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
             )
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
+            fused_experts = getattr(
+                getattr(self.routed_experts.quant_method, "moe_kernel", None),
+                "fused_experts",
+                None,
             )
+            fuse_shared = (
+                current_platform.is_device_capability(80)
+                and not envs.VLLM_BATCH_INVARIANT
+                and not torch.compiler.is_compiling()
+                and self._shared_experts is not None
+                and fused_experts is not None
+                and type(fused_experts).__name__ == "MarlinExperts"
+                and not self._fused_output_is_reduced
+                and self.routed_scaling_factor == 1.0
+                and self.routed_output_transform is None
+                and not self.do_naive_dispatch_combine
+                and self.moe_config.pcp_size == 1
+                and shared_experts_input is not None
+                and shared_experts_input.shape == hidden_states.shape
+                and 0 < hidden_states.shape[0] <= MAX_SM80_MOE_SUM_SHARED_TOKENS
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.shape[-1] % 512 == 0
+            )
+            if fuse_shared:
+                fused_experts._pending_shared_experts = (
+                    self._shared_experts,
+                    shared_experts_overlapping,
+                )
+            try:
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
+            finally:
+                shared_consumed = (
+                    fuse_shared and fused_experts._pending_shared_experts is None
+                )
+                if fuse_shared:
+                    fused_experts._pending_shared_experts = None
+
+            if shared_consumed:
+                return hidden_states.new_empty(0), fused_out
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -772,6 +814,9 @@ class MoERunner(MoERunnerInterface):
         # Extract outputs from result
         shared_output, fused_output = _unpack(result)
         fused_output = cast(torch.Tensor, fused_output)
+        if shared_output is not None and shared_output.numel() == 0:
+            # Shared-expert output was fused into Marlin's local moe_sum kernel.
+            shared_output = None
 
         if og_hidden_dim_pre_xform is not None:
             fused_output = fused_output[..., :og_hidden_dim_pre_xform]

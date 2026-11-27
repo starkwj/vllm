@@ -33,7 +33,9 @@ from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
 )
 from vllm.model_executor.layers.fused_moe.experts.marlin_sm80_route_pack import (
     MAX_SM80_ROUTE_PACK_ROUTES,
+    can_use_sm80_moe_sum_add_shared,
     marlin_sm80_route_pack,
+    sm80_moe_sum_add_shared,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
@@ -905,6 +907,24 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         topk_ids: torch.Tensor,
         expert_map: torch.Tensor | None,
     ) -> None:
+        pending = getattr(self, "_pending_shared_experts", None)
+        if (
+            pending is not None
+            and expert_map is not None
+            and can_use_sm80_moe_sum_add_shared(input, output, topk_ids)
+        ):
+            shared_experts, is_overlapping = pending
+            if is_overlapping:
+                shared_experts.wait()
+            shared_output = shared_experts.output
+            if can_use_sm80_moe_sum_add_shared(input, output, topk_ids, shared_output):
+                self._pending_shared_experts = None
+                sm80_moe_sum_add_shared(
+                    input, topk_ids, expert_map, shared_output, output
+                )
+                return
+            # Restore if shared_output failed contiguity/shape check.
+            shared_experts._output[shared_experts._output_idx] = shared_output
         if expert_map is not None:
             ops.moe_sum(input, output, topk_ids, expert_map)
         else:
