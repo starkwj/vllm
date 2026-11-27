@@ -494,6 +494,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
+        ca_comm = getattr(self, "ca_comm", None)
+        if (
+            not envs.VLLM_BATCH_INVARIANT
+            and ca_comm is not None
+            and not ca_comm.disabled
+            and input_.is_cuda
+            and 0 < input_.nbytes <= 512 * 1024
+        ):
+            input_contig = input_.contiguous()
+            output_tensor = ca_comm.custom_all_gather(input_contig)
+            if output_tensor is not None:
+                if dim == 0:
+                    return output_tensor
+                input_size = input_contig.size()
+                output_tensor = output_tensor.reshape((self.world_size,) + input_size)
+                output_tensor = output_tensor.movedim(0, dim)
+                return output_tensor.reshape(
+                    input_size[:dim]
+                    + (self.world_size * input_size[dim],)
+                    + input_size[dim + 1 :]
+                )
+
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather(input_, dim)
