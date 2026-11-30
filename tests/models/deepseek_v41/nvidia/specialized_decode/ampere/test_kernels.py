@@ -36,6 +36,22 @@ pytestmark = pytest.mark.skipif(
 DEVICE = "cuda"
 
 
+def test_global_topk_masks_padded_rows():
+    from vllm.models.deepseek_v41.common.ops.cache_utils import (
+        compute_global_topk_indices_and_lens,
+    )
+
+    topk = torch.tensor([[0, -1, 5], [2**30, 2**30, 2**30]], device=DEVICE)
+    requests = torch.tensor([0, 2**30], device=DEVICE)
+    table = torch.tensor([[3, 7]], device=DEVICE)
+    valid = torch.tensor([True, False], device=DEVICE)
+    indices, lengths = compute_global_topk_indices_and_lens(
+        topk, requests, table, 4, valid
+    )
+    torch.testing.assert_close(indices, topk.new_tensor([[12, -1, 29], [-1, -1, -1]]))
+    torch.testing.assert_close(lengths, lengths.new_tensor([2, 0]))
+
+
 def _paged(blocks: int, block_size: int, record: int, pad: int) -> torch.Tensor:
     """A zeroed uint8 cache `[blocks, block_size, record]` whose pages are
     `pad` bytes longer than their records."""

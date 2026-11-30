@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 import torch
 
 from vllm.config.cache import CacheDType
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Attention,
@@ -180,7 +180,8 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         output: torch.Tensor,
     ) -> None:
         """Sparse MLA of every token over its window and selected keys."""
-        attn_metadata = get_forward_context().attn_metadata
+        forward_context = get_forward_context()
+        attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
             # Profile run: no metadata and nothing to read.
             output.zero_()
@@ -221,6 +222,28 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                     swa_metadata.prefill_swa_lens,
                 )
             )
+        decode_cache: (
+            dict[
+                tuple[int | None, str | None, int, int],
+                tuple[torch.Tensor, torch.Tensor],
+            ]
+            | None
+        ) = None
+        # Decode padding is the same across SWA groups. Prefill groups can
+        # mask different rows during bounded replay, so keep those per layer.
+        if (
+            num_decode > 0
+            and (compressed_metadata is not None or self.is_index_source)
+            and not in_piecewise_cudagraph()
+        ):
+            index_cache = forward_context.additional_kwargs.setdefault(
+                "dsv41_ampere_global_topk", {}
+            )
+            assert self.topk_indices_buffer is not None
+            decode_cache = index_cache.setdefault(id(self.topk_indices_buffer), {})
+            if self.is_index_source:
+                decode_cache.clear()
+
         for start, count, swa_indices, swa_lens in segments:
             rows = slice(start, start + count)
             compressed_cache = compressed_indices = compressed_lens = None
@@ -228,15 +251,25 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
                 assert self.topk_indices_buffer is not None
                 assert swa_metadata.token_to_req_indices is not None
                 assert swa_metadata.is_valid_token is not None
-                compressed_indices, compressed_lens = (
-                    compute_global_topk_indices_and_lens(
+                key = (
+                    self.index_source_layer_id,
+                    self.compressed_cache_prefix,
+                    self.compress_ratio,
+                    count,
+                )
+                cache = decode_cache if start == 0 and num_decode else None
+                mapped = cache.get(key) if cache is not None else None
+                if mapped is None:
+                    mapped = compute_global_topk_indices_and_lens(
                         self.topk_indices_buffer[rows],
                         swa_metadata.token_to_req_indices[rows],
                         compressed_metadata.block_table,
                         compressed_metadata.block_size // self.compress_ratio,
                         swa_metadata.is_valid_token[rows],
                     )
-                )
+                    if cache is not None:
+                        cache[key] = mapped
+                compressed_indices, compressed_lens = mapped
                 compressed_cache = self._compressed_kv_cache()
             sparse_mla(
                 q[rows],
