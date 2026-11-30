@@ -10,7 +10,7 @@ To implement non-causal attention, we leverage the sparse attention implementati
 include the future query tokens in the top-k indices for each query token.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -70,7 +70,11 @@ from .model import (
     maybe_init_gemm_rs,
     prepare_mega_gate_routing_metadata,
 )
-from .ops.fused_markov import FusedMarkovSampler
+from .ops.fused_markov import (
+    FusedMarkovSampler,
+    greedy_markov_vocab_parallel,
+    init_greedy_markov_gather,
+)
 from .ops.mhc import (
     ampere_all_reduce_ready,
     boundary_all_reduce,
@@ -82,6 +86,8 @@ from .specialized_decode.ampere import is_ampere
 from .specialized_decode.hopper import is_hopper
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
     from .specialized_decode.runtime.draft import DraftDecode
     from .specialized_decode.sampling.sharded_markov import ShardedMarkovSampling
@@ -414,6 +420,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         extra = vllm_config.additional_config
         if not isinstance(extra, dict):
             extra = {}
+        self.sample_sequential: (
+            FusedMarkovSampler
+            | ShardedMarkovSampling
+            | Callable[[DSparkSpeculator, int, torch.Tensor], bool]
+        )
         if (
             (
                 specialized_decode_requested
@@ -425,7 +436,6 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             and getattr(vllm_config, "watermark_config", None) is None
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
         ):
-            self.sample_sequential: FusedMarkovSampler | ShardedMarkovSampling
             self.sample_sequential = FusedMarkovSampler(
                 vllm_config.scheduler_config.max_num_seqs,
                 self.config.vocab_size,
@@ -436,6 +446,18 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             self.markov_cache_dtype = vllm_config.model_config.head_dtype
             self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
             self.num_speculative_steps = spec_config.num_speculative_tokens
+        elif (
+            is_ampere()
+            and self.lm_head.tp_size > 1
+            and not envs.VLLM_BATCH_INVARIANT
+            and spec_config.draft_sample_method == "greedy"
+            and not spec_config.enable_adaptive_verification
+            and not vllm_config.parallel_config.enable_batch_sharded_sampling
+        ):
+            self.markov_packet_gather = init_greedy_markov_gather(
+                vllm_config, self.config.vocab_size // self.lm_head.tp_size
+            )
+            self.sample_sequential = self._sample_greedy_vocab_parallel
 
         self.set_moe_parameters()
 
@@ -530,6 +552,46 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         ):
             return None
         return shard.org_vocab_start_index, width
+
+    def _sample_greedy_vocab_parallel(
+        self, spec: "DSparkSpeculator", num_reqs: int, head_hidden: torch.Tensor
+    ) -> bool:
+        shard = self.draft_logits_shard()
+        bias = self.markov_bias_weight()
+        if (
+            not num_reqs
+            or spec.draft_logits is not None
+            or spec.use_confidence_head
+            or spec.use_acceptance_estimator
+            or shard is None
+            or bias is None
+            or getattr(self.model.markov_head.markov_w2, "use_skinny_gemm", False)
+            or head_hidden.dtype != torch.bfloat16
+        ):
+            return False
+        start, width = shard
+        tp_size = self.lm_head.tp_size
+        embedding = self.model.markov_head.markov_w1.weight
+        if width * tp_size != self.config.vocab_size or embedding.dtype != bias.dtype:
+            return False
+
+        sample_hidden = head_hidden[
+            spec.sample_indices[: num_reqs * spec.num_speculative_steps]
+        ]
+        base = self.compute_draft_logits_local(sample_hidden)
+        if base.dtype != bias.dtype or base.stride(-1) != 1:
+            return False
+        anchors = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+        greedy_markov_vocab_parallel(
+            base,
+            embedding,
+            bias[start : start + width],
+            anchors,
+            spec.draft_tokens[:num_reqs],
+            tp_size,
+            self.markov_packet_gather,
+        )
+        return True
 
     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
         return draft_ids  # full-vocab: draft ids are target ids
