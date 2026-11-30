@@ -457,6 +457,49 @@ def test_dsv4_fast_topk(
 
 
 @pytest.mark.skipif(
+    not current_platform.is_device_capability(80), reason="Requires SM80"
+)
+@pytest.mark.parametrize(
+    "rows,experts", [(1, 384), (8, 256), (17, 384), (32, 256), (33, 384), (64, 256)]
+)
+def test_dsv4_sm80_gate_splitk_matches_reference(rows, experts, dist_init):
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+        FusedTopKBiasRouter,
+    )
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+
+    torch.manual_seed(17)
+    hidden_size = 5120
+    x = torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16)
+    gate = GateLinear(
+        hidden_size, experts, out_dtype=torch.float32, params_dtype=torch.bfloat16
+    ).cuda()
+    with torch.no_grad():
+        gate.weight.copy_(torch.randn_like(gate.weight) * hidden_size**-0.5)
+    bias = torch.randn(experts, device="cuda", dtype=torch.float32)
+    bias_vl = torch.randn_like(bias)
+    input_ids = torch.arange(rows, device="cuda") + 10
+    router = FusedTopKBiasRouter(
+        top_k=6,
+        global_num_experts=experts,
+        e_score_correction_bias=bias,
+        scoring_func="sqrtsoftplus",
+        routed_scaling_factor=1.5,
+        bias_vl=bias_vl,
+        image_sentinel_lo=10,
+    )
+    logits, _ = gate(x)
+    expected_weights, expected_ids = router.select_experts(
+        x, logits, topk_indices_dtype=torch.int64, input_ids=input_ids
+    )
+    actual = router.try_select_experts_sm80(x, gate, torch.int64, input_ids)
+    assert actual is not None
+    weights, ids = actual
+    torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(weights, expected_weights, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.skipif(
     not (current_platform.is_rocm() and dsv4_topk_platform_supported()),
     reason="ROCm AITER MoE path on gfx950",
 )

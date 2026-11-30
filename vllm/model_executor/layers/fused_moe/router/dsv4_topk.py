@@ -7,6 +7,65 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 _TOPK = 6
+_GATE_SPLITS = 8
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _gate_splitk_sm80(
+    x_ptr,
+    w_ptr,
+    partials,
+    rows,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    split = tl.program_id(1)
+    m = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    k = split * (K // SPLITS) + tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for offset in range(0, K // SPLITS, BLOCK_K):
+        x = tl.load(x_ptr + m[:, None] * K + k[None, :] + offset, m[:, None] < rows, 0)
+        w = tl.load(w_ptr + n[:, None] * K + k[None, :] + offset)
+        acc += tl.dot(x, tl.trans(w))
+    tl.store(
+        partials + (split * rows + m[:, None]) * N + n[None, :],
+        acc,
+        m[:, None] < rows,
+    )
+
+
+def dsv4_gate_splitk_sm80(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Write FP32 gate partials for the SM80 top-k kernel to reduce."""
+    rows, hidden = hidden_states.shape
+    experts = weight.shape[0]
+    block_m = 16 if rows <= 16 else 32
+    block_n, block_k = 32, 128
+    partials = hidden_states.new_empty(
+        (_GATE_SPLITS, rows, experts), dtype=torch.float32
+    )
+    _gate_splitk_sm80[(experts // block_n, _GATE_SPLITS, triton.cdiv(rows, block_m))](
+        hidden_states,
+        weight,
+        partials,
+        rows,
+        hidden,
+        experts,
+        _GATE_SPLITS,
+        block_m,
+        block_n,
+        block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    return partials
+
 
 # Adapted from:
 # https://github.com/sgl-project/sglang/blob/main/python/sglang/jit_kernel/moe_fused_gate.py
@@ -48,7 +107,7 @@ def can_use_dsv4_topk(
 
 if dsv4_topk_platform_supported():
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["num_rows"])
     def _dsv4_topk_kernel(
         gating_output_ptr,
         correction_bias_ptr,
@@ -59,11 +118,13 @@ if dsv4_topk_platform_supported():
         input_ids_ptr,
         bias_vl_ptr,
         image_sentinel_lo,
+        num_rows,
         NUM_EXPERTS: tl.constexpr,
         BLOCK_N: tl.constexpr,
         HAS_PADDING: tl.constexpr,
         HAS_VL: tl.constexpr,
         launch_pdl: tl.constexpr,
+        NUM_SPLITS: tl.constexpr,
     ):
         row = tl.program_id(0)
         expert_offsets = tl.arange(0, BLOCK_N)
@@ -88,11 +149,12 @@ if dsv4_topk_platform_supported():
         if launch_pdl:
             tl.extra.cuda.gdc_wait()
 
-        logits = tl.load(
-            gating_output_ptr + row * NUM_EXPERTS + expert_offsets,
-            mask=expert_mask,
-            other=0.0,
-        ).to(tl.float32)
+        logit_ptr = gating_output_ptr + row * NUM_EXPERTS + expert_offsets
+        logits = tl.load(logit_ptr, expert_mask, other=0.0).to(tl.float32)
+        for split in tl.static_range(1, NUM_SPLITS):
+            logits += tl.load(
+                logit_ptr + split * num_rows * NUM_EXPERTS, expert_mask, other=0.0
+            )
         weights = tl.sqrt(tl.where(logits > 20.0, logits, tl.log(1.0 + tl.exp(logits))))
         current = tl.where(expert_mask, weights + bias, -float("inf"))
         current = tl.where(current == current, current, -1e30)
@@ -141,7 +203,9 @@ def dsv4_topk(
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    num_tokens, num_experts = gating_output.shape
+    """Select experts from gate logits or a stack of FP32 split-K partials."""
+    num_tokens, num_experts = gating_output.shape[-2:]
+    num_splits = gating_output.shape[0] if gating_output.ndim == 3 else 1
     if is_padding is not None:
         assert is_padding.dtype == torch.bool
         assert is_padding.shape == (num_tokens,)
@@ -170,11 +234,13 @@ def dsv4_topk(
             input_ids,
             bias_vl,
             image_sentinel_lo,
+            num_tokens if num_splits > 1 else 0,
             NUM_EXPERTS=num_experts,
             BLOCK_N=triton.next_power_of_2(num_experts),
             HAS_PADDING=is_padding is not None,
             HAS_VL=has_vl,
             num_warps=1,
             launch_pdl=current_platform.is_arch_support_pdl(),
+            NUM_SPLITS=num_splits,
         )
     return topk_weights, topk_ids

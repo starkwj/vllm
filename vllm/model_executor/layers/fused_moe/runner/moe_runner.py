@@ -43,6 +43,9 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import (
     FusedMoERouter,
 )
+from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
+    FusedTopKBiasRouter,
+)
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
 )
@@ -630,6 +633,7 @@ class MoERunner(MoERunnerInterface):
         input_ids: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
+        precomputed_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | UnfinalizedMoEOutput]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -681,12 +685,14 @@ class MoERunner(MoERunnerInterface):
         else:
             assert hidden_states_scale is None
             # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
-            )
+            if precomputed_topk is None:
+                precomputed_topk = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
+            topk_weights, topk_ids = precomputed_topk
 
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
@@ -998,13 +1004,27 @@ class MoERunner(MoERunnerInterface):
         # If the Runner holds the gate, apply it after the stream sync,
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
+        precomputed_topk = None
         if self.gate is not None:
             if self._fse_fuse_gate:
                 router_logits = dispatch_unquantized_gemm()(
                     self, hidden_states, self._combined_gate_weight, None
                 )
             else:
-                router_logits, _ = self.gate(hidden_states)
+                if (
+                    type(self.router) is FusedTopKBiasRouter
+                    and not self.do_naive_dispatch_combine
+                    and self.moe_config.pcp_size == 1
+                    and not self._quant_method.is_monolithic
+                ):
+                    precomputed_topk = self.router.try_select_experts_sm80(
+                        hidden_states,
+                        self.gate,
+                        self._quant_method.topk_indices_dtype or torch.int32,
+                        input_ids,
+                    )
+                if precomputed_topk is None:
+                    router_logits, _ = self.gate(hidden_states)
 
         with self._sequence_parallel_context():
             # TODO(bnell): parts of the dispatch/combine steps will go away once
@@ -1022,6 +1042,7 @@ class MoERunner(MoERunnerInterface):
                 input_ids=input_ids,
                 shared_experts_overlapping=shared_experts_overlapping,
                 hidden_states_scale=hidden_states_scale,
+                precomputed_topk=precomputed_topk,
             )
 
             return self._maybe_combine(

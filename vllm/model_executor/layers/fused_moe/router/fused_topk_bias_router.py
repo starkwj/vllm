@@ -18,11 +18,14 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
 )
 from vllm.model_executor.layers.fused_moe.router.dsv4_topk import (
     can_use_dsv4_topk,
+    dsv4_gate_splitk_sm80,
     dsv4_topk,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     _aiter_topk_gating_supported,
 )
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.platforms import current_platform
 
 # AITER instantiates biased_grouped_topk only for these NUM_GRP values, with at
 # most this many experts per group.
@@ -451,6 +454,74 @@ class FusedTopKBiasRouter(BaseRouter):
     @property
     def masks_padding(self) -> bool:
         return not rocm_aiter_ops.is_fused_moe_enabled()
+
+    def try_select_experts_sm80(
+        self,
+        hidden_states: torch.Tensor,
+        gate: torch.nn.Module,
+        indices_dtype: torch.dtype,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Route from split-K gate partials at small SM80 batch sizes."""
+        if (
+            not current_platform.is_device_capability(80)
+            or envs.VLLM_BATCH_INVARIANT
+            or torch.compiler.is_compiling()
+            or self.scoring_func != "sqrtsoftplus"
+            or self._hash_indices_table is not None
+            or self.num_fused_shared_experts
+            or self.eplb_state is not None
+            or self.capture_fn is not None
+            or self._routing_replay_out is not None
+            or type(gate) is not GateLinear
+            or not gate.is_unquantized
+            or gate.bias is not None
+            or gate.out_dtype != torch.float32
+            or gate._forward_hooks
+            or gate._forward_pre_hooks
+            or hidden_states.ndim != 2
+            or hidden_states.dtype != torch.bfloat16
+            or not hidden_states.is_contiguous()
+            or not 0 < hidden_states.shape[0] <= 64
+            or gate.weight.dtype != torch.bfloat16
+            or not gate.weight.is_contiguous()
+        ):
+            return None
+        rows, hidden = hidden_states.shape
+        experts = gate.weight.shape[0]
+        bias = self.e_score_correction_bias
+        if (
+            hidden != gate.weight.shape[1]
+            or hidden % 1024
+            or experts not in (256, 384)
+            or self.top_k != 6
+            or not self.renormalize
+            or indices_dtype not in (torch.int32, torch.int64)
+            or bias is None
+            or bias.dtype != torch.float32
+            or bias.shape != (experts,)
+            or not bias.is_contiguous()
+        ):
+            return None
+        if self.bias_vl is not None and (
+            input_ids is None
+            or input_ids.numel() != rows
+            or not input_ids.is_contiguous()
+            or self.bias_vl.dtype != torch.float32
+            or self.bias_vl.shape != (experts,)
+            or not self.bias_vl.is_contiguous()
+        ):
+            return None
+        return dsv4_topk(
+            dsv4_gate_splitk_sm80(hidden_states, gate.weight),
+            bias.data,
+            indices_dtype,
+            self.routed_scaling_factor,
+            is_padding=get_moe_padding_mask(rows),
+            input_ids=input_ids,
+            bias_vl=self.bias_vl.data if self.bias_vl is not None else None,
+            image_sentinel_lo=self.image_sentinel_lo,
+        )
 
     @property
     def routing_method_type(self) -> RoutingMethodType:
