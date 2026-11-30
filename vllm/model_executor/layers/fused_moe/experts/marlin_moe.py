@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 import vllm._custom_ops as ops
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
@@ -24,6 +25,10 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
+)
+from vllm.model_executor.layers.fused_moe.experts.marlin_sm80_route_pack import (
+    MAX_SM80_ROUTE_PACK_ROUTES,
+    marlin_sm80_route_pack,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
@@ -314,13 +319,27 @@ def fused_marlin_moe(
         if M * topk / E / block_size_m < 0.9:
             break
 
-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids,
-        block_size_m,
-        global_num_experts,
-        expert_map,
-        ignore_invalid_experts=True,
-    )
+    if (
+        block_size_m == 8
+        and topk == 6
+        and global_num_experts in (256, 384)
+        and 0 < topk_ids.numel() <= MAX_SM80_ROUTE_PACK_ROUTES
+        and topk_ids.is_contiguous()
+        and (expert_map is None or expert_map.is_contiguous())
+        and current_platform.is_device_capability(80)
+        and not envs.VLLM_BATCH_INVARIANT
+    ):
+        sorted_token_ids, expert_ids, num_tokens_post_padded = marlin_sm80_route_pack(
+            topk_ids, global_num_experts, expert_map
+        )
+    else:
+        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+            topk_ids,
+            block_size_m,
+            global_num_experts,
+            expert_map,
+            ignore_invalid_experts=True,
+        )
 
     assert activation is not None
     moe_output = _fused_marlin_moe(
