@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
+from collections import defaultdict
 from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import islice
@@ -810,6 +811,19 @@ class DeepseekV4DecoderLayer(nn.Module):
             boundary_weight=self.hc_attn_boundary_weight,
         )
         self.attn.forward_kv(positions, x)
+
+
+def _expert_weight_key(name: str) -> str:
+    return ".".join(name.rsplit("experts.", 1)[-1].split(".", 2)[:2])
+
+
+def _index_expert_weight_mapping(
+    mapping: list[tuple[str, str, int, str]],
+) -> dict[str, list[tuple[str, str, int, str]]]:
+    indexed: dict[str, list[tuple[str, str, int, str]]] = defaultdict(list)
+    for entry in mapping:
+        indexed[_expert_weight_key(entry[1])].append(entry)
+    return indexed
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
@@ -1624,8 +1638,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
-        # Pre-compute expert mapping ONCE.
         expert_mapping = self.get_expert_mapping()
+        indexed_experts = _index_expert_weight_mapping(expert_mapping)
 
         # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
         # block count so the standard loaders below slice it evenly (trailing
@@ -1685,7 +1699,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     ):
                         loaded_weight = loaded_weight.view(torch.uint8)
                     name_mapped = None
-                    for mapping in expert_mapping:
+                    candidates = indexed_experts.get(
+                        _expert_weight_key(name), expert_mapping
+                    )
+                    for mapping in candidates:
                         param_name, weight_name, expert_id, expert_shard_id = mapping
                         if weight_name not in name:
                             continue

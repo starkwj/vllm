@@ -63,6 +63,8 @@ from .model import (
     DeepseekV4Model,
     DeepseekV4MoE,
     DeepseekV41LLMForCausalLM,
+    _expert_weight_key,
+    _index_expert_weight_mapping,
     _linear_scale_param_name,
     _use_mega_gate,
     _use_sequence_parallel,
@@ -628,6 +630,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
 
     # --- Weight loading ----------------------------------------------------
 
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return not name.startswith(("mtp.", "context_wkv_proj."))
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the `mtp.{0,1,2}.*` draft weights from the target checkpoint.
 
@@ -654,6 +660,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 num_experts=n_draft_experts,
                 num_redundant_experts=first_layer.ffn.n_redundant_experts,
             )
+        indexed_experts = _index_expert_weight_mapping(expert_mapping)
         expert_scale_suffix = (
             ".weight_scale"
             if getattr(self.config, "expert_dtype", "fp4") == "fp4"
@@ -714,7 +721,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                     loaded_weight = loaded_weight.view(torch.uint8)
                 # A checkpoint expert can map to multiple local physical replicas.
                 # Load every local slot or the remaining replicas stay uninitialized.
-                for param_name, weight_name, expert_id, shard_id in expert_mapping:
+                candidates = indexed_experts.get(
+                    _expert_weight_key(name), expert_mapping
+                )
+                for param_name, weight_name, expert_id, shard_id in candidates:
                     if weight_name not in name:
                         continue
                     name_mapped = name.replace(weight_name, param_name)
