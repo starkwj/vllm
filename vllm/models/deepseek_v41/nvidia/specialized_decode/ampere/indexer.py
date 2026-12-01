@@ -125,12 +125,36 @@ def _scale_bytes(scales: torch.Tensor) -> torch.Tensor:
     return scales.contiguous().view(torch.uint8).view(*scales.shape, 4)
 
 
+def _dense_decode_row_bytes(
+    max_model_len: int,
+    topk_tokens: int,
+    candidate_out: torch.Tensor | None,
+    candidate_block_size: int,
+) -> int:
+    topk_bytes = workspace_bytes(max_model_len, topk_tokens)
+    if candidate_out is not None:
+        topk_bytes = max(
+            topk_bytes,
+            workspace_bytes(
+                max_model_len, candidate_out.shape[1], candidate_block_size
+            ),
+        )
+    return round_up(max_model_len, 4) * torch.float32.itemsize + topk_bytes
+
+
+def _dense_decode_chunk_rows(row_bytes: int) -> int:
+    budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    return max(1, budget // max(1, row_bytes))
+
+
 def _reserve_profile_memory(
     device: torch.device,
     head_dim: int,
     max_model_len: int,
     total_seq_lens: int,
     topk_indices_buffer: torch.Tensor,
+    candidate_out: torch.Tensor | None,
+    candidate_block_size: int,
 ) -> None:
     """Allocate, once, the op's peak transient memory for the memory profile:
     the key-gather workspace, the larger of a prefill chunk's FP32 logits and
@@ -149,10 +173,11 @@ def _reserve_profile_memory(
             cfg.scheduler_config.max_num_seqs,
             cfg.scheduler_config.max_num_batched_tokens,
         ) * (1 + cfg.num_speculative_tokens)
-    decode_row_bytes = round_up(
-        max_model_len, 256
-    ) * torch.float32.itemsize + workspace_bytes(
-        max_model_len, topk_indices_buffer.shape[1]
+    decode_row_bytes = _dense_decode_row_bytes(
+        max_model_len, topk_indices_buffer.shape[1], candidate_out, candidate_block_size
+    )
+    max_decode_tokens = min(
+        max_decode_tokens, _dense_decode_chunk_rows(decode_row_bytes)
     )
     logits_bytes = max(
         envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
@@ -488,33 +513,56 @@ def _decode_rows_topk(
         and group * q_values.shape[1] <= logits_kernels.THREADS
     ):
         group = 1
-    logits = logits_kernels.paged_mqa_logits(
-        q_values,
-        q_scales,
-        kv_cache,
-        weights.contiguous(),
-        row_lens,
-        block_table,
-        1,
-        max_model_len,
-        group=group,
-    )
-    if not own:
-        _select(
-            logits,
-            row_lens,
-            candidates,
-            candidate_block_size,
-            candidate_write,
-            topk_backend,
-        )
-        get_indexer_topk(topk_backend)(
-            logits, lens, 1, topk_out, topk_tokens, max_seq_len
-        )
+    if rows == 0:
         return
-    if candidates is not None and candidate_write:
-        decode_topk(logits, row_lens, candidates, candidate_block_size)
-    decode_topk(logits, row_lens, topk_out)
+    candidate_out = candidates if own and candidate_write else None
+    row_bytes = _dense_decode_row_bytes(
+        max_model_len, topk_tokens, candidate_out, candidate_block_size
+    )
+    chunk_rows = min(rows, _dense_decode_chunk_rows(row_bytes))
+    if chunk_rows < group:
+        group = 1
+    chunk_rows = chunk_rows // group * group
+    scratch = None
+    if chunk_rows < rows:
+        scratch = torch.empty(
+            (chunk_rows, round_up(max_model_len, 4)),
+            dtype=torch.float32,
+            device=q_values.device,
+        )[:, :max_model_len]
+    for begin in range(0, rows, chunk_rows):
+        stop = min(begin + chunk_rows, rows)
+        part = slice(begin, stop)
+        logits = logits_kernels.paged_mqa_logits(
+            q_values[part],
+            q_scales[part],
+            kv_cache,
+            weights[part].contiguous(),
+            row_lens[part],
+            block_table[part],
+            1,
+            max_model_len,
+            group=group,
+            out=scratch[: stop - begin] if scratch is not None else None,
+        )
+        if own:
+            if candidate_out is not None:
+                decode_topk(
+                    logits, row_lens[part], candidate_out[part], candidate_block_size
+                )
+            decode_topk(logits, row_lens[part], topk_out[part])
+        else:
+            _select(
+                logits,
+                row_lens[part],
+                candidates[part] if candidates is not None else None,
+                candidate_block_size,
+                candidate_write,
+                topk_backend,
+            )
+            get_indexer_topk(topk_backend)(
+                logits, lens[part], 1, topk_out[part], topk_tokens, max_seq_len
+            )
 
 
 @eager_break_during_capture
@@ -548,6 +596,8 @@ def dsv41_ampere_sparse_attn_indexer(
             max_model_len,
             total_seq_lens,
             topk_indices_buffer,
+            candidate_blocks if candidate_write and topk_backend == "auto" else None,
+            candidate_block_size,
         )
         return topk_indices_buffer
     metadata = attn_metadata[_resolve_layer_name(k_cache_prefix)]

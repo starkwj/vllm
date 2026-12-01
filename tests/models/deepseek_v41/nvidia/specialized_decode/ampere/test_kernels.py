@@ -281,6 +281,71 @@ def test_paged_logits(heads, block_size, splits, group):
     _assert_rows_close(got, want, lens, 1e-4)
 
 
+@pytest.mark.parametrize(
+    "width,topk,candidate_topk,budgeted_rows",
+    [(32768, 32, 32, 7), (80000, 512, 2048, 2)],
+)
+def test_decode_indexer_chunks_dense_logits(
+    monkeypatch, width, topk, candidate_topk, budgeted_rows
+):
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import indexer
+    from vllm.v1.attention.backends.mla.indexer import DeepSeekV32IndexerDecodeMetadata
+
+    torch.manual_seed(123)
+    requests, group, heads = 5, 3, 32
+    rows = requests * group
+    cache = _index_key_cache(64, 64)
+    table = torch.randperm(64, device=DEVICE, dtype=torch.int32).repeat(rows, 1)
+    lens = torch.randint(32, 4097, (rows,), device=DEVICE, dtype=torch.int32)
+    lens[-1] = 0
+    q, scales = reference.mxfp4_quantize(torch.randn(rows, heads, 128, device=DEVICE))
+    weights = torch.randn(rows, heads, device=DEVICE)
+    decode = DeepSeekV32IndexerDecodeMetadata(
+        table,
+        lens,
+        lens.new_full((requests,), group),
+        False,
+        lens.new_empty(0),
+        write_max_decode_len=group,
+    )
+
+    def run(out, candidates):
+        indexer._decode_rows_topk(
+            decode,
+            cache,
+            q,
+            scales,
+            weights,
+            topk,
+            width,
+            4096,
+            out,
+            candidates,
+            8,
+            True,
+            "auto",
+            0,
+            rows,
+            requests,
+        )
+
+    baseline = torch.empty((rows, topk), dtype=torch.int32, device=DEVICE)
+    expected_candidates = baseline.new_empty((rows, candidate_topk))
+    out, candidates = torch.empty_like(baseline), torch.empty_like(expected_candidates)
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "16")
+    run(baseline, expected_candidates)
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+    row_bytes = indexer._dense_decode_row_bytes(width, topk, candidates, 8)
+    assert indexer._dense_decode_chunk_rows(row_bytes) == budgeted_rows
+    run(out, candidates)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out, candidates)
+    graph.replay()
+    torch.testing.assert_close(out, baseline, rtol=0, atol=0)
+    torch.testing.assert_close(candidates, expected_candidates, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("block_size,splits", [(64, None), (32, 1), (64, 3)])
 def test_candidate_logits(block_size, splits):
     """A candidate consumer: compact logits bitwise against the dense ones, and

@@ -567,6 +567,7 @@ def paged_mqa_logits(
     max_len: int,
     splits: int | None = None,
     group: int = 1,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Paged logits `[rows, max_len]` (FP32, rows 16-byte aligned): row
     `m` scores the first `lens[m]` keys of request `m // next_n` in the
@@ -578,9 +579,14 @@ def paged_mqa_logits(
     assert lens.dtype == torch.int32 and lens.numel() == rows
     assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
     assert k_cache.dtype == torch.uint8 and k_cache.shape[1] * 68 <= k_cache.stride(0)
-    out = torch.empty(
-        (rows, (max_len + 3) // 4 * 4), dtype=torch.float32, device=q_values.device
-    )[:, :max_len]
+    if out is None:
+        out = torch.empty(
+            (rows, (max_len + 3) // 4 * 4), dtype=torch.float32, device=q_values.device
+        )[:, :max_len]
+    else:
+        assert out.shape == (rows, max_len)
+        assert out.dtype == torch.float32 and out.stride(1) == 1
+        assert out.stride(0) % 4 == 0
     if rows == 0 or max_len == 0:
         return out
     assert rows % group == 0 and group * heads <= THREADS
