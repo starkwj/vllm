@@ -3,7 +3,10 @@
 """Fused MoE utilities for GPTQ."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -29,12 +32,14 @@ from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
 from vllm.model_executor.layers.fused_moe.experts.marlin_sm80_route_pack import (
     MAX_SM80_ROUTE_PACK_ROUTES,
     marlin_sm80_route_pack,
+    sm80_moe_sum_add_shared,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import route_major_moe_output
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
     TopKWeightAndReduceNoOP,
@@ -655,8 +660,35 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         return E, M, N, K, topk
 
 
+@dataclass
+class _SharedExpertFinalize:
+    experts: "MarlinExperts"
+    shared_experts: SharedExperts
+    overlapping: bool
+    output: torch.Tensor | None = None
+    fused: bool = False
+
+
+_shared_expert_finalize: ContextVar[_SharedExpertFinalize | None] = ContextVar(
+    "_shared_expert_finalize", default=None
+)
+
+
 class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
     """Marlin-based fused MoE expert implementation."""
+
+    supports_local_shared_finalize = False
+
+    @contextmanager
+    def finalize_with_shared_experts(
+        self, shared_experts: SharedExperts, overlapping: bool
+    ) -> Iterator[_SharedExpertFinalize]:
+        finalize = _SharedExpertFinalize(self, shared_experts, overlapping)
+        token = _shared_expert_finalize.set(finalize)
+        try:
+            yield finalize
+        finally:
+            _shared_expert_finalize.reset(token)
 
     @staticmethod
     def prepare_fp8_weights(
@@ -903,6 +935,30 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         topk_ids: torch.Tensor,
         expert_map: torch.Tensor | None,
     ) -> None:
+        finalize = _shared_expert_finalize.get()
+        if (
+            finalize is not None
+            and finalize.experts is self
+            and expert_map is not None
+            and expert_map.is_contiguous()
+            and topk_ids.is_contiguous()
+            and input.is_contiguous()
+            and output.is_contiguous()
+        ):
+            if finalize.overlapping:
+                finalize.shared_experts.wait()
+            shared = finalize.shared_experts.output
+            if (
+                shared.shape == output.shape
+                and shared.dtype == torch.bfloat16
+                and output.dtype == torch.bfloat16
+                and input.dtype == torch.bfloat16
+                and shared.is_contiguous()
+            ):
+                sm80_moe_sum_add_shared(input, topk_ids, expert_map, shared, output)
+                finalize.fused = True
+                return
+            finalize.output = shared
         if expert_map is not None:
             ops.moe_sum(input, output, topk_ids, expert_map)
         else:

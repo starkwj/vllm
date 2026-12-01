@@ -384,7 +384,13 @@ def supports_ampere_all_reduce(vllm_config: VllmConfig) -> bool:
     if (
         not current_platform.is_device_capability(80)
         or tp_size not in (2, 4, 8)
-        or parallel.enable_expert_parallel
+        or (
+            parallel.enable_expert_parallel
+            and (
+                parallel.data_parallel_size > 1
+                or parallel.prefill_context_parallel_size > 1
+            )
+        )
         or config.hidden_size % (8 * tp_size)
     ):
         return False
@@ -400,12 +406,13 @@ def init_ampere_all_reduce(vllm_config: VllmConfig) -> None:
     from ..specialized_decode.ampere.all_reduce import AmpereAllReduce
 
     group = get_tp_group()
+    parallel = vllm_config.parallel_config
     config = vllm_config.model_config.hf_config
     _ampere_all_reduce = AmpereAllReduce(
         group.device_group,
         config.hidden_size,
         group.device,
-        top_k=config.num_experts_per_tok,
+        top_k=None if parallel.enable_expert_parallel else config.num_experts_per_tok,
     )
     logger.info_once(
         "DSV4.1 mHC: CuTe DSL two-shot Lamport all-reduce for up to %d tokens.",

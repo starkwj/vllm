@@ -105,22 +105,27 @@ def test_supports_mhc_all_reduce(monkeypatch, value, tp, multicast, expected):
 
 
 @pytest.mark.parametrize(
-    ("value", "tp", "custom", "expected"),
+    ("value", "tp", "custom", "ep", "dp", "pcp", "expected"),
     [
         # A100 at TP8, 4 and 2 with vLLM's custom all-reduce.
-        (80, 8, "on", True),
-        (80, 4, "on", True),
-        (80, 2, "on", True),
-        (80, 6, "on", False),
+        (80, 8, "on", False, 1, 1, True),
+        (80, 8, "on", True, 1, 1, True),
+        (80, 8, "on", True, 2, 1, False),
+        (80, 8, "on", True, 1, 2, False),
+        (80, 4, "on", False, 1, 1, True),
+        (80, 2, "on", False, 1, 1, True),
+        (80, 6, "on", False, 1, 1, False),
         # Without full peer access the custom all-reduce is off or absent.
-        (80, 8, "disabled", False),
-        (80, 8, "partial", False),
-        (80, 8, None, False),
+        (80, 8, "disabled", False, 1, 1, False),
+        (80, 8, "partial", False, 1, 1, False),
+        (80, 8, None, False, 1, 1, False),
         # H100 fuses the all-reduce into the boundaries instead.
-        (90, 8, "on", False),
+        (90, 8, "on", False, 1, 1, False),
     ],
 )
-def test_supports_ampere_all_reduce(monkeypatch, value, tp, custom, expected):
+def test_supports_ampere_all_reduce(
+    monkeypatch, value, tp, custom, ep, dp, pcp, expected
+):
     """Which TP deployments reduce at the SM80 boundaries with their own
     two-shot kernel."""
     monkeypatch.setattr(
@@ -139,7 +144,10 @@ def test_supports_ampere_all_reduce(monkeypatch, value, tp, custom, expected):
     )
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp, enable_expert_parallel=False
+            tensor_parallel_size=tp,
+            enable_expert_parallel=ep,
+            data_parallel_size=dp,
+            prefill_context_parallel_size=pcp,
         ),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(hidden_size=5120)),
     )

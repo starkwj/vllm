@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING, cast
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.compilation import CompilationMode
 from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
     get_ep_group,
@@ -18,6 +20,7 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
+    in_piecewise_cudagraph,
     is_forward_context_available,
 )
 from vllm.logger import init_logger
@@ -26,11 +29,15 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.experts.marlin_sm80_route_pack import (
+    MAX_SM80_SHARED_FINALIZE_ROWS,
+)
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
+    MoEPrepareAndFinalizeNoDPEPModular,
     MoEPrepareAndFinalizeNoDPEPMonolithic,
     _quantize_input,
 )
@@ -107,6 +114,8 @@ def get_layer_from_name(layer_name: str) -> MoERunnerInterface:
 # on older versions it remains a plain str.
 if TYPE_CHECKING:
     from typing import TypeAlias
+
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExperts
 
     _layer_name_type: TypeAlias = str | LayerName
 else:
@@ -313,7 +322,19 @@ class MoERunner(MoERunnerInterface):
         self._forward_entry = self._select_forward()
 
         # For smuggling this layer into the fused moe custom op
-        register_layer_for_moe_forward_op(get_current_vllm_config(), self)
+        vllm_config = get_current_vllm_config()
+        register_layer_for_moe_forward_op(vllm_config, self)
+        self._can_fuse_local_shared = (
+            self._shared_experts is not None
+            and moe_config.ep_size > 1
+            and current_platform.is_device_capability(80)
+            and vllm_config.compilation_config.mode == CompilationMode.NONE
+            and not vllm_config.compilation_config.fast_moe_cold_start
+            and not enable_dbo
+            and not vllm_config.parallel_config.use_ubatching
+            and vllm_config.lora_config is None
+            and not envs.VLLM_BATCH_INVARIANT
+        )
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
@@ -634,6 +655,7 @@ class MoERunner(MoERunnerInterface):
         shared_experts_overlapping: bool = False,
         hidden_states_scale: torch.Tensor | None = None,
         precomputed_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        local_marlin_experts: "MarlinExperts | None" = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | UnfinalizedMoEOutput]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -694,13 +716,28 @@ class MoERunner(MoERunnerInterface):
                 )
             topk_weights, topk_ids = precomputed_topk
 
-            fused_out = self.routed_experts.forward_modular(
-                x=hidden_states,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                shared_experts=self._shared_experts,
-                shared_experts_input=shared_experts_input,
-            )
+            if local_marlin_experts is not None:
+                assert self._shared_experts is not None
+                with local_marlin_experts.finalize_with_shared_experts(
+                    self._shared_experts, shared_experts_overlapping
+                ) as finalize:
+                    fused_out = self.routed_experts.forward_modular(
+                        x=hidden_states,
+                        topk_weights=topk_weights,
+                        topk_ids=topk_ids,
+                        shared_experts=self._shared_experts,
+                        shared_experts_input=shared_experts_input,
+                    )
+                if finalize.fused or finalize.output is not None:
+                    return finalize.output, fused_out
+            else:
+                fused_out = self.routed_experts.forward_modular(
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=self._shared_experts,
+                    shared_experts_input=shared_experts_input,
+                )
 
         if shared_experts_overlapping:
             assert self._shared_experts is not None
@@ -745,6 +782,49 @@ class MoERunner(MoERunnerInterface):
             assert zero_expert_output is not None
             result = result + zero_expert_output
         return result
+
+    def _local_marlin_experts(
+        self,
+        hidden_states: torch.Tensor,
+        shared_input: torch.Tensor | None,
+    ) -> "MarlinExperts | None":
+        config = self.moe_config
+        if (
+            self.routed_scaling_factor != 1.0
+            or self.routed_output_transform is not None
+            or self.do_naive_dispatch_combine
+            or config.dp_size != 1
+            or config.pcp_size != 1
+            or shared_input is None
+            or shared_input.shape != hidden_states.shape
+            or hidden_states.dtype != torch.bfloat16
+            or not 0 < hidden_states.shape[0] <= MAX_SM80_SHARED_FINALIZE_ROWS
+            or hidden_states.shape[-1] % 512 != 0
+            or config.experts_per_token > 8
+            or self.expert_map is None
+            or in_piecewise_cudagraph()
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+
+        kernel = self._quant_method.moe_kernel
+        if kernel is None or not isinstance(
+            kernel.prepare_finalize, MoEPrepareAndFinalizeNoDPEPModular
+        ):
+            return None
+        from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+            MarlinExperts,
+        )
+
+        experts = kernel.fused_experts
+        if (
+            isinstance(experts, MarlinExperts)
+            and experts.supports_local_shared_finalize
+            and experts.post_gemm2_hook is None
+            and experts._lora_context is None
+        ):
+            return experts
+        return None
 
     def forward(
         self,
@@ -795,16 +875,30 @@ class MoERunner(MoERunnerInterface):
             )
         )
 
-        result = self._forward_entry(
-            hidden_states,
-            router_logits,
-            shared_experts_input,
-            input_ids,
-            self._encode_layer_name(),
-            self.moe_config.hidden_dim_unpadded
-            if self._quant_method.has_unpadded_output
-            else 0,
+        local_marlin_experts = (
+            self._local_marlin_experts(hidden_states, shared_experts_input)
+            if self._can_fuse_local_shared
+            else None
         )
+        if local_marlin_experts is not None:
+            result = self._forward_impl(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                local_marlin_experts=local_marlin_experts,
+            )
+        else:
+            result = self._forward_entry(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                self.moe_config.hidden_dim_unpadded
+                if self._quant_method.has_unpadded_output
+                else 0,
+            )
 
         #
         # Note: there are two all-reduce points below. They are mutually
@@ -972,6 +1066,8 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
+        *,
+        local_marlin_experts: "MarlinExperts | None" = None,
     ) -> (
         torch.Tensor
         | UnfinalizedMoEOutput
@@ -1043,7 +1139,10 @@ class MoERunner(MoERunnerInterface):
                 shared_experts_overlapping=shared_experts_overlapping,
                 hidden_states_scale=hidden_states_scale,
                 precomputed_topk=precomputed_topk,
+                local_marlin_experts=local_marlin_experts,
             )
+            if local_marlin_experts is not None and shared_output is None:
+                return hidden_states
 
             return self._maybe_combine(
                 shared_output,

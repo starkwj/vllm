@@ -7,6 +7,7 @@ from vllm.triton_utils import tl, triton
 
 # Larger sort tiles lose most of the single-warp latency advantage on SM80.
 MAX_SM80_ROUTE_PACK_ROUTES = 128
+MAX_SM80_SHARED_FINALIZE_ROWS = 64
 
 
 @triton.jit
@@ -85,3 +86,59 @@ def marlin_sm80_route_pack(
         num_warps=1,
     )
     return sorted_ids, experts, count
+
+
+@triton.jit
+def _moe_sum_add_shared_sm80(
+    routes,
+    topk_ids,
+    expert_map,
+    shared,
+    output,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    acc = tl.full((BLOCK_H,), 0.0, tl.float32)
+    for k in tl.static_range(TOPK):
+        expert = tl.load(topk_ids + row * TOPK + k)
+        local = tl.load(
+            expert_map + expert, (expert >= 0) & (expert < NUM_EXPERTS), other=-1
+        )
+        if local >= 0:
+            acc += tl.load(routes + (row * TOPK + k) * H + cols).to(tl.float32)
+    routed = acc.to(tl.bfloat16).to(tl.float32)
+    shared_value = tl.load(shared + row * H + cols).to(tl.float32)
+    tl.store(output + row * H + cols, shared_value + routed)
+
+
+def sm80_moe_sum_add_shared(
+    routes: torch.Tensor,
+    topk_ids: torch.Tensor,
+    expert_map: torch.Tensor,
+    shared: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    """Sum local Marlin routes and add the shared output with BF16 rounding."""
+    rows, topk, hidden = routes.shape
+    if rows <= 16:
+        block_h, warps = 128, 8
+    elif hidden % 1024 == 0:
+        block_h, warps = 1024, 4
+    else:
+        block_h, warps = 512, 8
+    _moe_sum_add_shared_sm80[(rows, hidden // block_h)](
+        routes,
+        topk_ids,
+        expert_map,
+        shared,
+        output,
+        hidden,
+        topk,
+        expert_map.numel(),
+        block_h,
+        num_warps=warps,
+    )

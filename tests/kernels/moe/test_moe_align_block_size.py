@@ -8,8 +8,10 @@ Run `pytest tests/kernels/moe/test_moe_align_block_size.py`.
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.experts.marlin_sm80_route_pack import (
     marlin_sm80_route_pack,
+    sm80_moe_sum_add_shared,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     batched_moe_align_block_size,
@@ -24,6 +26,37 @@ NUM_EXPERTS = [32, 160, 256, 257]
 TOP_KS = [1, 2, 16, 32]
 BLOCK_SIZES = [32, 128]
 set_random_seed(0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(80), reason="SM80 Marlin finalize"
+)
+@pytest.mark.parametrize("rows,hidden", [(1, 5120), (16, 5120), (17, 4608), (64, 5120)])
+def test_marlin_shared_finalize_preserves_bf16_rounding(rows, hidden):
+    topk = 6
+    expert_storage = torch.full((385,), -1, device="cuda", dtype=torch.int32)
+    expert_storage[-1] = 0
+    expert_map = expert_storage[:-1]
+    expert_map[1::8] = torch.arange(48, device="cuda", dtype=torch.int32)
+    ids = torch.randint(0, 384, (rows, topk), device="cuda", dtype=torch.int32)
+    ids[:, 0] = -1
+    ids[:, -1] = expert_map.numel()
+    ids[-1, 1:4] = torch.tensor([9, 1, 17], device="cuda", dtype=torch.int32)
+    routes = torch.randn(rows, topk, hidden, device="cuda", dtype=torch.bfloat16)
+    reference_ids = ids.masked_fill(ids >= expert_map.numel(), -1)
+    routes[(reference_ids < 0) | (expert_map[reference_ids] < 0)] = torch.nan
+    shared = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    output = torch.empty_like(shared)
+    routed = torch.empty_like(shared)
+
+    ops.moe_sum(routes, routed, reference_ids, expert_map)
+    graph = torch.cuda.CUDAGraph()
+    sm80_moe_sum_add_shared(routes, ids, expert_map, shared, output)
+    with torch.cuda.graph(graph):
+        sm80_moe_sum_add_shared(routes, ids, expert_map, shared, output)
+    graph.replay()
+
+    torch.testing.assert_close(output, shared + routed, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("num_experts,num_tokens", [(32, 8), (256, 8), (256, 1024)])

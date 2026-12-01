@@ -227,6 +227,7 @@ class DeferringMarlinExperts(MarlinExperts):
     per device (`_identity_index`) serves every deferred call (Marlin's
     `post_gemm2_hook` path would build it with a kernel per call)."""
 
+    supports_local_shared_finalize = True
     route_index: torch.Tensor | None = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
