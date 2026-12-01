@@ -66,6 +66,7 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
 # The SM80 mHC kernels (specialized_decode/ampere/mhc.py) take boundaries of
 # up to this many rows; larger ones keep the TileLang kernels.
 AMPERE_MHC_MAX_TOKENS = 256
+AMPERE_MHC_ALL_REDUCE_MAX_TOKENS = 192
 # SM90 runs the same kernels up to this many rows, with the coefficients on
 # CUDA cores (see ``_uses_mma``): on H100 at TP8 with five draft tokens they
 # beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
@@ -412,6 +413,7 @@ def init_ampere_all_reduce(vllm_config: VllmConfig) -> None:
         group.device_group,
         config.hidden_size,
         group.device,
+        capacity=AMPERE_MHC_ALL_REDUCE_MAX_TOKENS,
         top_k=None if parallel.enable_expert_parallel else config.num_experts_per_tok,
     )
     logger.info_once(

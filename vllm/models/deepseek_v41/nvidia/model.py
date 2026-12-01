@@ -1072,18 +1072,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.column_gathers = supports_column_gathers(vllm_config)
         if self.column_gathers:
             self._init_engram_column_gathers(vllm_config)
-        if self.fuse_mhc_all_reduce and vllm_config.lora_config is None:
-            # A MoE's top-k finalize folds into the next layer's first mHC
-            # boundary, which the last local layer lacks and an engram layer
-            # replaces with its own all-reduce. Experts with LoRA always
-            # finalize themselves.
-            local_layers = list(islice(self.layers, self.start_layer, self.end_layer))
-            for layer, successor in zip(local_layers, local_layers[1:]):
-                assert isinstance(layer, DeepseekV4DecoderLayer)
-                assert isinstance(successor, DeepseekV4DecoderLayer)
-                if successor.engram is None:
-                    layer.ffn.defer_finalize()
-
         # Decoder-side SWA bounded replay: in eager prefill steps the layers past
         # the last KV source run on each request's trailing window only
         # (decoder_replay_layers.py).
@@ -1125,6 +1113,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.end_layer - 1,
                 config.sliding_window,
             )
+
+        if self.fuse_mhc_all_reduce and vllm_config.lora_config is None:
+            # Replay may select a subset of rows, so its input must be finalized.
+            for i in range(self.start_layer, self.end_layer - 1):
+                if (
+                    self.decoder_replay_layers is not None
+                    and i + 1 == self.decoder_replay_start
+                ):
+                    continue
+                layer, successor = self.layers[i], self.layers[i + 1]
+                assert isinstance(layer, DeepseekV4DecoderLayer)
+                assert isinstance(successor, DeepseekV4DecoderLayer)
+                if successor.engram is None:
+                    layer.ffn.defer_finalize()
 
         # The n-gram hash needs a slot-keyed rolling store of compressed ids
         # (chunked prefill / decode lookback); key it off the first local

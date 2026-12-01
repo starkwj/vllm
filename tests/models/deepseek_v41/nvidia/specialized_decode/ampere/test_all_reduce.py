@@ -150,12 +150,14 @@ def _check(rank: int) -> None:
     assert reduce is not None
     step = 0
     ctas = reduce.ctas
-    for seed, rows in enumerate([1, 6, 24, 96, 128, 7, 24, 96, 1, 128] * 2):
+    for seed, rows in enumerate(
+        [1, 6, 24, 96, reduce.capacity, 7, 24, 96, 1, reduce.capacity] * 2
+    ):
         reduce.ctas = 5 if seed % 2 else ctas
         x = _partial(rows, rank, seed)
         _late(rank, step := step + 1)
         _assert_reduced(reduce(x), x)
-    for seed, rows in enumerate([1, 6, 96, 128, 7, 24]):
+    for seed, rows in enumerate([1, 6, 96, reduce.capacity, 7, 24]):
         x = _partial(rows, rank, 400 + seed)
         boundary = _boundary(rows, seed)
         streams, post, comb, pre, weight = boundary
@@ -165,7 +167,7 @@ def _check(rank: int) -> None:
         _late(rank, step := step + 1)
         got = reduce.post_collapse(x, streams, post, comb, pre, weight, EPS, write_aux)
         _assert_post_collapsed(reduce, x, boundary, pre, write_aux, got)
-    for seed, rows in enumerate([1, 6, 96, 128, 7, 24]):
+    for seed, rows in enumerate([1, 6, 96, reduce.capacity, 7, 24]):
         moe = _moe(rows, rank, 500 + seed)
         boundary = _boundary(rows, 500 + seed)
         streams, post, comb, pre, weight = boundary
