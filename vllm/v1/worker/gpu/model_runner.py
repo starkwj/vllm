@@ -1763,6 +1763,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
+            compute_token_ids = self.model_state.compute_greedy_token_ids
+            if (
+                compute_token_ids is not None
+                and grammar_output is None
+                and self.masked_token_ids is None
+            ):
+                from vllm.v1.worker.gpu.sample.sharded_greedy import (
+                    try_sample_sharded_greedy,
+                )
+
+                greedy_output = try_sample_sharded_greedy(
+                    compute_token_ids,
+                    sample_hidden_states,
+                    input_batch,
+                    self.sampler,
+                    self.rejection_sampler,
+                )
+                if greedy_output is not None:
+                    return (
+                        greedy_output,
+                        greedy_output.num_sampled,
+                        greedy_output.num_rejected,
+                    )
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:

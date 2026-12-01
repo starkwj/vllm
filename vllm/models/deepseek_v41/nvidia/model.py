@@ -1928,18 +1928,20 @@ class DeepseekV41LLMForCausalLM(
             )
         else:
             self.lm_head = PPMissingLayer()
-        if self.model.column_gathers and isinstance(self.lm_head, ParallelLMHead):
-            # The vocabulary shards go through the Lamport gather; the DSpark
-            # draft model's head (same shape) shares it.
+        if isinstance(self.lm_head, ParallelLMHead) and (
+            self.model.column_gathers or (is_ampere() and self.lm_head.tp_size > 1)
+        ):
             from .specialized_decode.ampere.columns import (
                 AmpereLogitsProcessor,
                 init_column_gathers,
             )
 
-            head_dtype = vllm_config.model_config.head_dtype
-            init_column_gathers(
-                [self.lm_head.num_embeddings_per_partition * head_dtype.itemsize]
-            )
+            if self.model.column_gathers:
+                head_dtype = vllm_config.model_config.head_dtype
+                row_bytes = (
+                    self.lm_head.num_embeddings_per_partition * head_dtype.itemsize
+                )
+                init_column_gathers([row_bytes, 16])
             self.logits_processor = AmpereLogitsProcessor(config.vocab_size)
         else:
             self.logits_processor = LogitsProcessor(config.vocab_size)

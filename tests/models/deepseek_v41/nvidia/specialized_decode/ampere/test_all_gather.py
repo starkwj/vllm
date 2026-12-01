@@ -164,9 +164,10 @@ def _check_columns(rank: int) -> None:
     from vllm.distributed import get_tp_group
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import columns
 
-    columns.init_column_gathers(list(COLUMN_ROW_BYTES))
+    columns.init_column_gathers([*COLUMN_ROW_BYTES, 16])
     gathers = [columns._gathers[size] for size in COLUMN_ROW_BYTES]
     assert all(g.capacity == 128 and g.side_by_side for g in gathers)
+    assert columns._gathers[16].capacity == 192
     ctas = gathers[0].ctas
     step = 100
     for seed, rows in enumerate([1, 6, 48, 128, 96, 3, 80, 128, 24, 1] * 2):
@@ -185,7 +186,7 @@ def _check_columns(rank: int) -> None:
         assert int(gather.generations.max()) < 3
 
     # One graph of a call of each size, replayed with new inputs.
-    sizes = list(zip(COLUMN_ROW_BYTES, (96, 6, 80)))
+    sizes = [*zip(COLUMN_ROW_BYTES, (96, 6, 80)), (16, 192)]
     locals_ = [_columns(rows, size, rank, 0) for size, rows in sizes]
     for local in locals_:
         columns.all_gather_columns(local)
@@ -193,7 +194,7 @@ def _check_columns(rank: int) -> None:
     with torch.cuda.graph(graph):
         outs = [columns.all_gather_columns(local) for local in locals_]
     for replay in range(REPLAYS):
-        seeds = [300 + 3 * replay + i for i in range(len(sizes))]
+        seeds = [300 + len(sizes) * replay + i for i in range(len(sizes))]
         for local, (size, rows), seed in zip(locals_, sizes, seeds):
             local.copy_(_columns(rows, size, rank, seed))
         _late(rank, step := step + 1)
@@ -202,15 +203,30 @@ def _check_columns(rank: int) -> None:
             _assert_columns(out, size, seed)
 
     # Above the capacity, the TP group's all-gather (no sentinel rewrite).
-    local = _columns(129, COLUMN_ROW_BYTES[0], rank, 7)
-    out = columns.all_gather_columns(local)
-    want = torch.cat([_columns(129, COLUMN_ROW_BYTES[0], s, 7) for s in range(TP)], 1)
-    assert torch.equal(out.view(torch.int32), want.view(torch.int32))
+    for row_bytes, rows in [(COLUMN_ROW_BYTES[0], 129), (16, 193)]:
+        local = _columns(rows, row_bytes, rank, 7)
+        out = columns.all_gather_columns(local)
+        want = torch.cat([_columns(rows, row_bytes, r, 7) for r in range(TP)], 1)
+        assert torch.equal(out.view(torch.int32), want.view(torch.int32))
 
     # The logits processor's gather of a step's vocabulary shards.
     processor = columns.AmpereLogitsProcessor(TP * COLUMN_ROW_BYTES[2] // 2)
     local = _columns(96, COLUMN_ROW_BYTES[2], rank, 11)
     _assert_columns(processor._gather_logits(local), COLUMN_ROW_BYTES[2], 11)
+
+    shard = torch.full((4, 16), -float("inf"), device="cuda", dtype=torch.bfloat16)
+    shard[0, 2] = 3
+    shard[1, 3] = -0.0 if rank == 0 else 0.0
+    shard[2, 4] = 6
+    shard[3, -1] = 99
+    if rank == 1:
+        shard[2, 1] = float("nan")
+    for prefer_nan, expected in ((False, [2, 3, 4, 0]), (True, [2, 3, 17, 0])):
+        got = columns.greedy_token_ids(shard, rank * 16, 15, TP, prefer_nan)
+        assert got.tolist() == expected
+    large = shard.repeat(48, 1)
+    got = columns.greedy_token_ids(large, rank * 16, 15, TP, True)
+    assert got.tolist() == [2, 3, 17, 0] * 48
 
 
 def _check(rank: int) -> None:

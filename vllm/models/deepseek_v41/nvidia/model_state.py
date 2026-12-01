@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -239,6 +240,11 @@ class DeepseekV41ModelState(DefaultModelState):
         device: torch.device,
     ):
         super().__init__(vllm_config, model, encoder_cache, device)
+        lm_model = getattr(model, "language_model", model)
+        logits_processor = getattr(lm_model, "logits_processor", None)
+        compute_token_ids = getattr(logits_processor, "compute_greedy_token_ids", None)
+        if compute_token_ids is not None:
+            self.compute_greedy_token_ids = partial(compute_token_ids, lm_model.lm_head)
         self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         max_local_reqs = self.max_num_reqs * (2 if self.pcp_size > 1 else 1)
         depth = model.token_lookback_depth
