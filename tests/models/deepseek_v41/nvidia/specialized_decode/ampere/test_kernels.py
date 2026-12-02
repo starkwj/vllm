@@ -485,25 +485,26 @@ def test_candidate_logits_fp8(next_n):
             assert torch.equal(chosen.sort().values, best.sort().values)
 
 
+@pytest.mark.parametrize("small_batch", [False, True])
 @pytest.mark.parametrize("k,group", [(512, 1), (2048, 8)])
 @pytest.mark.parametrize("ties", [False, True])
 # 2^18 takes the two-launch selection; 2^14 fits one chunk (one launch, for
 # both block sizes); 2^16 is one chunk of blocks exactly but four of scores.
-@pytest.mark.parametrize("width", [1 << 18, 1 << 16, 1 << 14])
-def test_decode_topk(k, group, ties, width):
+@pytest.mark.parametrize("width", [1 << 20, 1 << 18, 1 << 16, 1 << 14])
+def test_decode_topk(k, group, ties, width, small_batch):
     from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import topk
 
     torch.manual_seed(0)
     # Empty, short, exactly k, one past k, and long rows (beyond 1024 * 4 per
     # thread run, and the full width).
-    lens = [0, 7, k * group, k * group + 1, 9001, 70000, width, 100000]
+    lens = [0, 7, k * group, k * group + 1, 9001, 70000, width, 196607, 196609]
     logits = torch.randn(len(lens), width, device=DEVICE)
     if ties:
         logits = torch.round(logits * 4) / 4
     logits[5, :20000] = 0.0
     lens = torch.tensor(lens, dtype=torch.int32, device=DEVICE)
     out = torch.full((len(lens), k + 16), 77, dtype=torch.int32, device=DEVICE)
-    topk.decode_topk(logits, lens, out[:, :k], group)
+    topk.decode_topk(logits, lens, out[:, :k], group, small_batch=small_batch)
     want = reference.decode_topk(logits, lens, k, group)
     torch.testing.assert_close(out[:, :k], want, rtol=0, atol=0)
     assert (out[:, k:] == 77).all()

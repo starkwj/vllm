@@ -7,7 +7,7 @@ Each decode step, every indexer layer keeps the `k` best of a row's
 width `max_model_len`, is never read). The candidate source layer also
 keeps its row's best key blocks: the top `k` blocks of `group` positions,
 a block scoring the maximum of its positions and the newest block pinned on
-top. `DecodeTopK` does both, one CTA of 1024 threads per row, so the rows
+top. `DecodeTopK` does both, one CTA per row, so the rows
 of a step run side by side and a CTA reads only its row's `lens` scores.
 
 Selection is an exact radix select on the order-preserving 32-bit key of
@@ -74,8 +74,6 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
 
 from .codecs import load_s32
 
-THREADS = 1024
-WARPS = THREADS // 32
 # The three radix digits: (shift, bits), high digit first.
 DIGITS = ((21, 11), (10, 11), (0, 10))
 BINS = 1 << 11
@@ -83,6 +81,9 @@ BINS = 1 << 11
 PINNED = 0xFFFFFFFF
 # Scores per CTA of a long row's first launch.
 CHUNK = 16384
+SMALL_BATCH_CHUNK = 8192
+SMALL_BATCH_LONG_CHUNK = 12288
+LONG_ROW_MIN_ELEMENTS = 192 * 1024
 
 
 @cute.jit
@@ -93,16 +94,18 @@ def _order_key(bits: Uint32) -> Uint32:
     return bits ^ (sign | Uint32(0x80000000))
 
 
-def chunk_elements(k: int, group: int) -> int:
+def chunk_elements(k: int, group: int, *, small_batch: bool = False) -> int:
     """Elements (scores or blocks) per chunk of a long row."""
-    return max(CHUNK // group, 4 * k)
+    return max((SMALL_BATCH_CHUNK if small_batch else CHUNK) // group, 4 * k)
 
 
-def workspace_bytes(width: int, k: int, group: int = 1) -> int:
+def workspace_bytes(
+    width: int, k: int, group: int = 1, *, small_batch: bool = False
+) -> int:
     """Bytes per row of the two-launch workspace for logits `width` wide
     (the chunks' picked keys and positions), 0 when a row fits one chunk."""
     elements = (width + group - 1) // group
-    size = chunk_elements(k, group)
+    size = chunk_elements(k, group, small_batch=small_batch)
     if elements <= size:
         return 0
     return (elements + size - 1) // size * k * 8
@@ -113,7 +116,7 @@ class DecodeTopK:
     `group` scores; see the module docstring. `stage` 0 selects whole
     rows, 1 the chunks of long rows, and 2 among the chunks' picks."""
 
-    def __init__(self, k: int, group: int, remap: int = 0, stage: int = 0):
+    def __init__(self, k: int, group: int, remap: int, stage: int, small_batch: bool):
         assert k % 4 == 0 and (group == 1 or group % 4 == 0)
         assert remap == 0 or (group == 1 and stage == 0)
         assert stage in (0, 1, 2)
@@ -122,14 +125,20 @@ class DecodeTopK:
         # Keys per candidate block of compact rows, or 0 for dense rows.
         self.remap = remap
         self.stage = stage
+        self.threads = 512 if small_batch else 1024
+        self.warps = self.threads // 32
         # Elements per chunk of the two-launch selection.
-        self.chunk = chunk_elements(k, group)
+        self.chunk = chunk_elements(k, group, small_batch=small_batch)
+        self.long_chunk = self.chunk
+        if small_batch and group == 1 and stage > 0:
+            self.long_chunk = max(SMALL_BATCH_LONG_CHUNK, 4 * k)
         # Keys a CTA keeps in shared memory: stages 0 and 1 select from at
         # most one chunk, each thread at most ``run`` (a multiple of four)
         # elements; the last stage reads the chunks' picks from global.
         self.cache = 0
         if stage < 2:
-            self.cache = -(-self.chunk // (4 * THREADS)) * 4 * THREADS
+            tile = 4 * self.threads
+            self.cache = -(-self.long_chunk // tile) * tile
 
     @cute.jit
     def __call__(
@@ -152,7 +161,7 @@ class DecodeTopK:
         @cute.struct
         class Storage:
             hist: cute.struct.MemRange[Int32, BINS]
-            sums: cute.struct.MemRange[Int32, 2 * WARPS]
+            sums: cute.struct.MemRange[Int32, 2 * self.warps]
             state: cute.struct.MemRange[Int32, 4]
             keys: cute.struct.Align[
                 cute.struct.MemRange[Uint32, max(self.cache, 4)], 16
@@ -177,7 +186,7 @@ class DecodeTopK:
             Storage,
         ).launch(
             grid=grid,
-            block=[THREADS, 1, 1],
+            block=[self.threads, 1, 1],
             smem=Storage.size_in_bytes(),  # type: ignore[attr-defined]
             stream=stream,
         )
@@ -248,15 +257,15 @@ class DecodeTopK:
                 b = b + up_b
         if lane == 31:
             sums[warp] = a
-            sums[WARPS + warp] = b
+            sums[self.warps + warp] = b
         cute.arch.barrier()
         base_a = Int32(0)
         base_b = Int32(0)
         total_a = Int32(0)
         total_b = Int32(0)
-        for w in cutlass.range_constexpr(WARPS):
+        for w in cutlass.range_constexpr(self.warps):
             warp_a = sums[w]
-            warp_b = sums[WARPS + w]
+            warp_b = sums[self.warps + w]
             if w < warp:
                 base_a = base_a + warp_a
                 base_b = base_b + warp_b
@@ -301,7 +310,7 @@ class DecodeTopK:
         """Keys of elements `first .. first + 3` through the CTA's shared
         key cache: `fill` (the first pass) loads them and stores them,
         later passes read them back. A thread's `i`-th element sits at
-        `i * THREADS + tid` (`cached_at` for `first`), so a warp's
+        `i * threads + tid` (`cached_at` for `first`), so a warp's
         accesses fall in distinct banks. Without a cache (the last stage),
         every pass loads them."""
         if cutlass.const_expr(self.cache == 0):
@@ -309,13 +318,13 @@ class DecodeTopK:
         if cutlass.const_expr(fill):
             keys = self._load(row, picked_keys, first, n, positions)
             for j in cutlass.range_constexpr(4):
-                cache[cached_at + j * THREADS] = keys[j]
+                cache[cached_at + j * self.threads] = keys[j]
             return keys
         return [
             cache[cached_at],
-            cache[cached_at + THREADS],
-            cache[cached_at + 2 * THREADS],
-            cache[cached_at + 3 * THREADS],
+            cache[cached_at + self.threads],
+            cache[cached_at + 2 * self.threads],
+            cache[cached_at + 3 * self.threads],
         ]
 
     @cute.kernel
@@ -362,7 +371,10 @@ class DecodeTopK:
         gPicks = cute.make_tensor(picked + picks, cute.make_layout(chunks * k))
         # This CTA selects from elements [low, low + count): into the output
         # (direct), into its chunk's picks, or (last stage) from the picks.
-        size = self.chunk
+        size = Int32(self.chunk)
+        if cutlass.const_expr(self.long_chunk != self.chunk):  # noqa: SIM102
+            if n >= LONG_ROW_MIN_ELEMENTS:
+                size = Int32(self.long_chunk)
         low = Int32(0)
         count = n
         direct = True
@@ -374,8 +386,13 @@ class DecodeTopK:
             direct = False
             # Every chunk but the last has k picks; a row within one chunk
             # has its answer already.
-            last = (n + size - 1) // size - 1
-            count = last * k + cutlass.min(k, n - last * size)
+            last = (n - 1) // self.chunk
+            last_start = last * self.chunk
+            if cutlass.const_expr(self.long_chunk != self.chunk):  # noqa: SIM102
+                if n >= LONG_ROW_MIN_ELEMENTS:
+                    last = (n - 1) // self.long_chunk
+                    last_start = last * self.long_chunk
+            count = last * k + cutlass.min(k, n - last_start)
             if n <= size:
                 count = Int32(-1)
         if cutlass.const_expr(self.remap > 0):
@@ -384,7 +401,7 @@ class DecodeTopK:
             keys_len = load_s32(key_lens + Int64(row) * 4)
             if keys_len <= k:
                 count = Int32(-1)
-                for i in cutlass.range(tid, k, THREADS, unroll=1):
+                for i in cutlass.range(tid, k, self.threads, unroll=1):
                     chosen = Int32(-1)
                     if i < keys_len:
                         chosen = i
@@ -392,20 +409,22 @@ class DecodeTopK:
         if count >= 0 and count <= k:
             if direct:
                 if chunk == 0:
-                    for i in cutlass.range(tid, k, THREADS, unroll=1):
+                    for i in cutlass.range(tid, k, self.threads, unroll=1):
                         chosen = Int32(-1)
                         if i < count:
                             chosen = self._position(listed, i)
                         gOut[i] = chosen
             else:
                 if cutlass.const_expr(self.stage == 2):
-                    for i in cutlass.range(tid, k, THREADS, unroll=1):
+                    for i in cutlass.range(tid, k, self.threads, unroll=1):
                         chosen = Int32(-1)
                         if i < count:
                             chosen = gPicks[i]
                         gOut[i] = chosen
                 else:
-                    for first in cutlass.range(tid * 4, count, THREADS * 4, unroll=1):
+                    for first in cutlass.range(
+                        tid * 4, count, self.threads * 4, unroll=1
+                    ):
                         keys = self._keys(src, low + first, n, positions)
                         for j in cutlass.range_constexpr(4):
                             if first + j < count:
@@ -415,15 +434,15 @@ class DecodeTopK:
             smem = cutlass.utils.SmemAllocator()
             storage = smem.allocate(Storage)
             hist = storage.hist.get_tensor(cute.make_layout(BINS))
-            sums = storage.sums.get_tensor(cute.make_layout(2 * WARPS))
+            sums = storage.sums.get_tensor(cute.make_layout(2 * self.warps))
             state = storage.state.get_tensor(cute.make_layout(4))
             cache = storage.keys.get_tensor(cute.make_layout(max(self.cache, 4)))
             # Thread ``tid`` owns elements [begin, end), a multiple of four long.
-            run = ((count + THREADS - 1) // THREADS + 3) // 4 * 4
+            run = ((count + self.threads - 1) // self.threads + 3) // 4 * 4
             begin = low + cutlass.min(tid * run, count)
             end = cutlass.min(begin + run, low + count)
-            for i in cutlass.range_constexpr(BINS // THREADS):
-                hist[tid + i * THREADS] = 0
+            for i in cutlass.range_constexpr(BINS // self.threads):
+                hist[tid + i * self.threads] = 0
             cute.arch.barrier()
 
             # ---- radix select: the prefix of the k-th key ----
@@ -436,7 +455,7 @@ class DecodeTopK:
                 if done == 0:
                     digit_mask = Uint32((1 << bits) - 1)
                     for first in cutlass.range(begin, end, 4, unroll=1):
-                        cached_at = (first - begin) * THREADS + tid
+                        cached_at = (first - begin) * self.threads + tid
                         keys = self._read(
                             src, stored, cache, cached_at, first, n, positions, d == 0
                         )
@@ -448,15 +467,15 @@ class DecodeTopK:
                     cute.arch.barrier()
                     # Thread t holds the digits (1 << bits) - 1 - per * t - i,
                     # so the prefix sums count the keys above its digits.
-                    per = (1 << bits) // THREADS
+                    per = (1 << bits) // self.threads
                     counts = []
                     for i in cutlass.range_constexpr(per):
                         index = (1 << bits) - 1 - per * tid - i
                         counts.append(hist[index])
                         hist[index] = 0
                     mine = counts[0]
-                    if cutlass.const_expr(per == 2):
-                        mine = counts[0] + counts[1]
+                    for i in cutlass.range_constexpr(1, per):
+                        mine = mine + counts[i]
                     inclusive, _, _, _ = self._scan(mine, Int32(0), sums, warp, lane)
                     above = inclusive - mine
                     for i in cutlass.range_constexpr(per):
@@ -476,7 +495,7 @@ class DecodeTopK:
             taken = Int32(0)
             tied = Int32(0)
             for first in cutlass.range(begin, end, 4, unroll=1):
-                cached_at = (first - begin) * THREADS + tid
+                cached_at = (first - begin) * self.threads + tid
                 keys = self._read(
                     src, stored, cache, cached_at, first, n, positions, False
                 )
@@ -493,7 +512,7 @@ class DecodeTopK:
             ties_before = tied_end - tied
             slot = taken_end - taken + cutlass.min(ties_before, need)
             for first in cutlass.range(begin, end, 4, unroll=1):
-                cached_at = (first - begin) * THREADS + tid
+                cached_at = (first - begin) * self.threads + tid
                 keys = self._read(
                     src, stored, cache, cached_at, first, n, positions, False
                 )
@@ -516,7 +535,7 @@ class DecodeTopK:
                             slot = slot + 1
             if direct or cutlass.const_expr(self.stage == 2):
                 chosen = taken_total + cutlass.min(tied_total, need)
-                for i in cutlass.range(chosen + tid, k, THREADS, unroll=1):
+                for i in cutlass.range(chosen + tid, k, self.threads, unroll=1):
                     gOut[i] = -1
 
 
@@ -528,9 +547,11 @@ def _pointer(dtype: type[cutlass.Numeric], tensor: torch.Tensor, align: int):
 
 
 @cache
-def _kernel(device_index: int, k: int, group: int, remap: int = 0, stage: int = 0):
+def _kernel(
+    device_index: int, k: int, group: int, remap: int, stage: int, small_batch: bool
+):
     """`DecodeTopK` compiled for a device, `k`, block size, candidate
-    block size of compact rows (0: dense rows) and stage."""
+    block size of compact rows (0: dense rows), stage and batch variant."""
     fake = (
         make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Int32, 4, cute.AddressSpace.gmem, assumed_align=4),
@@ -542,7 +563,7 @@ def _kernel(device_index: int, k: int, group: int, remap: int = 0, stage: int = 
     )
     with torch.accelerator.device_index(device_index):
         return cute.compile(
-            DecodeTopK(k, group, remap, stage),
+            DecodeTopK(k, group, remap, stage, small_batch),
             *fake,
             *(Int32(1),) * 6,
             make_fake_stream(),
@@ -557,6 +578,8 @@ def decode_topk(
     candidates: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     key_lens: torch.Tensor | None = None,
+    *,
+    small_batch: bool = False,
 ) -> None:
     """Top `out.shape[1]` of each row of `logits` (FP32 `[rows, width]`,
     rows 16-byte aligned) over its first `lens[row]` columns, or over its
@@ -575,6 +598,7 @@ def decode_topk(
     assert lens.dtype == torch.int32 and lens.numel() == rows and lens.is_contiguous()
     remap = 0
     if candidates is not None:
+        assert not small_batch
         assert group == 1 and candidate_block_size > 0
         assert candidates.dtype == torch.int32 and candidates.stride(1) == 1
         assert candidates.shape[0] >= rows
@@ -585,7 +609,7 @@ def decode_topk(
     if rows == 0:
         return
     elements = (width + group - 1) // group
-    size = chunk_elements(k, group)
+    size = chunk_elements(k, group, small_batch=small_batch)
     # A compact row selects in one launch, from at most one chunk (the CTA's
     # shared key cache); a wider row would overrun it, so this check stays
     # under ``python -O``.
@@ -605,7 +629,7 @@ def decode_topk(
         )
         picked = torch.empty_like(picked_keys)
     for stage in stages:
-        _kernel(logits.device.index, k, group, remap, stage)(
+        _kernel(logits.device.index, k, group, remap, stage, small_batch)(
             _pointer(Float32, logits, 16),
             _pointer(Int32, lens, 4),
             _pointer(Int32, out, 4),

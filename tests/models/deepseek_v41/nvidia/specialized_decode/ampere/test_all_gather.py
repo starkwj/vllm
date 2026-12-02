@@ -14,7 +14,7 @@ Each check runs one rank late, so a missing wait reads a peer's stale data:
   unit's generation in 0..2;
 * one CUDA graph of three calls replayed with new inputs;
 * the indexer's share gather (`_gather_topk_shares`) for the row splits of
-  steps of 4, 8, 13 and 16 requests of six rows, in place with the kernel,
+  steps of 1, 4, 8, 13 and 16 requests of six rows, in place with the kernel,
   and of 24 requests, above its capacity, with the custom all-gather: the
   step's rows rebuilt in order;
 * side by side, BF16 rows of the Engram heads (1,536 bytes a rank), the
@@ -116,9 +116,11 @@ def _check_shares(rank: int) -> None:
 
     type(gather).__call__ = counted  # type: ignore[method-assign]
     try:
-        for num_requests in (4, 8, 13, 16, 24):
+        for num_requests in (1, 4, 8, 13, 16, 24):
             rows = 6 * num_requests
-            shard = indexer._decode_row_shard(rows, num_requests, TP, rank)
+            shard = indexer._decode_row_shard(
+                rows, num_requests, TP, rank, split_single_request=True
+            )
             assert shard is not None
             start, end, share_rows = shard
             # Row r's top-k is r + 1 everywhere: the full step every rank wants.
@@ -129,13 +131,34 @@ def _check_shares(rank: int) -> None:
             def score(out: torch.Tensor, start=start, end=end, want=want) -> None:
                 out.copy_(want[start:end])
 
-            indexer._gather_topk_shares(
-                buffer, TOPK, rows, share_rows, end - start, score
+            assert indexer._gather_topk_shares(
+                buffer,
+                TOPK,
+                rows,
+                share_rows,
+                end - start,
+                score,
+                require_in_place=num_requests == 1,
             )
             assert torch.equal(buffer[:rows], want), num_requests
+            if num_requests == 1:
+                assert (buffer[rows:TP] == -1).all()
+                assert (buffer[TP:] == 777).all()
+
+        def unexpected_score(out: torch.Tensor) -> None:
+            pytest.fail(
+                "an unsupported in-place gather must leave scoring to the caller"
+            )
+
+        for columns, topk in ((TOPK + 4, TOPK), (TOPK - 4, TOPK - 4)):
+            buffer = torch.full((TP, columns), 777, dtype=torch.int32, device="cuda")
+            assert not indexer._gather_topk_shares(
+                buffer, topk, 6, 1, 1, unexpected_score, require_in_place=True
+            )
+            assert (buffer == 777).all()
     finally:
         type(gather).__call__ = original  # type: ignore[method-assign]
-    assert calls == [6, 6, 12, 12]
+    assert calls == [1, 6, 6, 12, 12]
 
 
 def _columns(rows: int, row_bytes: int, rank: int, seed: int) -> torch.Tensor:

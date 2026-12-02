@@ -4,10 +4,10 @@
 
 Three kinds of tensor are all-gathered across the TP group in a decode step:
 
-* the row-sharded sparse-attention indexer's top-k: in a step of at least
-  two requests, each rank scores and top-k's only its share of the
-  indexer's rows (`indexer.py`: whole requests, equal shares, a short or
-  empty one padded with -1), then gathers the selected int32 indices
+* the row-sharded sparse-attention indexer's top-k: each rank scores and
+  selects its share of whole requests or one request's verification rows
+  (`indexer.py`: equal shares, a short or empty one padded with -1),
+  then gathers the selected int32 indices
   (`index_topk` = 512 a row) so every rank has all rows;
 * the vocabulary-parallel logits of the target and the DSpark draft model
   (`columns.py`): every rank has every row's logits over its slice of the

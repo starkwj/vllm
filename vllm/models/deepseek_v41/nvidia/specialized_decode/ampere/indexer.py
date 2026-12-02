@@ -92,9 +92,7 @@ if TYPE_CHECKING:
 
 # MXFP4 keys: 64 packed value bytes and 4 UE8M0 scale bytes per 128 dims.
 _VALUE_BYTES, _SCALE_BYTES = 64, 4
-# Fewest requests of a decode step whose rows are split over the TP ranks:
-# from two on, the scoring a rank saves outweighs the top-k exchange.
-ROW_SHARD_MIN_REQUESTS = 2
+_SMALL_TOPK_BATCH_ROWS = 6
 # The Lamport all-gather of the decode shares, built once by
 # init_ampere_all_gather.
 _ampere_all_gather: "AmpereAllGather | None" = None
@@ -130,13 +128,18 @@ def _dense_decode_row_bytes(
     topk_tokens: int,
     candidate_out: torch.Tensor | None,
     candidate_block_size: int,
+    *,
+    small_batch: bool = False,
 ) -> int:
-    topk_bytes = workspace_bytes(max_model_len, topk_tokens)
+    topk_bytes = workspace_bytes(max_model_len, topk_tokens, small_batch=small_batch)
     if candidate_out is not None:
         topk_bytes = max(
             topk_bytes,
             workspace_bytes(
-                max_model_len, candidate_out.shape[1], candidate_block_size
+                max_model_len,
+                candidate_out.shape[1],
+                candidate_block_size,
+                small_batch=small_batch,
             ),
         )
     return round_up(max_model_len, 4) * torch.float32.itemsize + topk_bytes
@@ -174,7 +177,11 @@ def _reserve_profile_memory(
             cfg.scheduler_config.max_num_batched_tokens,
         ) * (1 + cfg.num_speculative_tokens)
     decode_row_bytes = _dense_decode_row_bytes(
-        max_model_len, topk_indices_buffer.shape[1], candidate_out, candidate_block_size
+        max_model_len,
+        topk_indices_buffer.shape[1],
+        candidate_out,
+        candidate_block_size,
+        small_batch=True,
     )
     max_decode_tokens = min(
         max_decode_tokens, _dense_decode_chunk_rows(decode_row_bytes)
@@ -321,9 +328,8 @@ def _decode_topk(
     """Top-k of the decode tokens, one row per token straight from the cache
     pages.
 
-    In a pure-decode step of at least `ROW_SHARD_MIN_REQUESTS` requests,
-    each TP rank scores and selects only its share of the rows, whole
-    requests when the decodes are uniform (`_decode_row_shard`), and a TP
+    In a pure-decode step, TP ranks can split whole requests or the
+    verification rows of one request (`_decode_row_shard`). A TP
     all-gather of the int32 top-k rows rebuilds `topk_indices_buffer`
     (`_gather_topk_shares`). The candidate consumers read their source's
     index K cache and so take its share: a rank's consumers read only the
@@ -337,54 +343,65 @@ def _decode_topk(
     tp_group = get_tp_group()
     shard = None
     if topk_backend == "auto" and metadata.num_prefills == 0:
-        shard = _decode_row_shard(
-            rows, metadata.num_decodes, tp_group.world_size, tp_group.rank_in_group
+        split_single_request = (
+            metadata.num_decodes == 1
+            and decode.decode_is_uniform
+            and _ampere_all_gather is not None
         )
-    if shard is None:
-        _decode_rows_topk(
-            decode,
-            kv_cache,
-            q_values,
-            q_scales,
-            weights,
-            topk_tokens,
-            max_model_len,
-            metadata.max_seq_len,
-            topk_indices_buffer[:rows, :topk_tokens],
-            candidate_blocks,
-            candidate_block_size,
-            candidate_write,
-            topk_backend,
-            0,
+        shard = _decode_row_shard(
             rows,
             metadata.num_decodes,
+            tp_group.world_size,
+            tp_group.rank_in_group,
+            split_single_request=split_single_request,
         )
-        return
-    start, end, share_rows = shard
-    _gather_topk_shares(
-        topk_indices_buffer,
-        topk_tokens,
-        rows,
-        share_rows,
-        end - start,
-        lambda out: _decode_rows_topk(
-            decode,
-            kv_cache,
-            q_values[start:end],
-            q_scales[start:end],
-            weights[start:end],
+    if shard is not None:
+        start, end, share_rows = shard
+        single_request = metadata.num_decodes == 1
+        if _gather_topk_shares(
+            topk_indices_buffer,
             topk_tokens,
-            max_model_len,
-            metadata.max_seq_len,
-            out,
-            candidate_blocks,
-            candidate_block_size,
-            candidate_write,
-            topk_backend,
-            start,
-            end,
-            (end - start) * metadata.num_decodes // rows,
-        ),
+            rows,
+            share_rows,
+            end - start,
+            lambda out: _decode_rows_topk(
+                decode,
+                kv_cache,
+                q_values[start:end],
+                q_scales[start:end],
+                weights[start:end],
+                topk_tokens,
+                max_model_len,
+                metadata.max_seq_len,
+                out,
+                candidate_blocks,
+                candidate_block_size,
+                candidate_write,
+                topk_backend,
+                start,
+                end,
+                1 if single_request else (end - start) * metadata.num_decodes // rows,
+            ),
+            require_in_place=single_request,
+        ):
+            return
+    _decode_rows_topk(
+        decode,
+        kv_cache,
+        q_values,
+        q_scales,
+        weights,
+        topk_tokens,
+        max_model_len,
+        metadata.max_seq_len,
+        topk_indices_buffer[:rows, :topk_tokens],
+        candidate_blocks,
+        candidate_block_size,
+        candidate_write,
+        topk_backend,
+        0,
+        rows,
+        metadata.num_decodes,
     )
 
 
@@ -395,7 +412,9 @@ def _gather_topk_shares(
     share_rows: int,
     filled: int,
     score: Callable[[torch.Tensor], None],
-) -> None:
+    *,
+    require_in_place: bool = False,
+) -> bool:
     """Score this rank's share of the decode rows and gather every rank's
     share, in rank order, into the first `rows` rows of
     `topk_indices_buffer`.
@@ -405,7 +424,9 @@ def _gather_topk_shares(
     (`ampere/all_gather.py`) the shares are scored into and gathered in
     place in the buffer's first `world * share_rows` rows (past `rows`
     only -1 padding lands); otherwise into a private share, gathered with
-    the TP group's custom all-gather and copied.
+    the TP group's custom all-gather and copied. Return False without
+    scoring when `require_in_place` is set and the Lamport gather cannot
+    use these views.
     """
     tp_group = get_tp_group()
     shares = topk_indices_buffer[: tp_group.world_size * share_rows, :topk_tokens]
@@ -418,7 +439,9 @@ def _gather_topk_shares(
         if filled:
             score(local[:filled])
         gather(local, shares)
-        return
+        return True
+    if require_in_place:
+        return False
     # Equal shares for the all-gather; a short or empty share is -1 padded.
     local = torch.full(
         (share_rows, topk_tokens),
@@ -432,25 +455,34 @@ def _gather_topk_shares(
     # bits unchanged.
     gathered = sp_all_gather(local.view(torch.float32)).view(torch.int32)
     topk_indices_buffer[:rows, :topk_tokens] = gathered[:rows]
+    return True
 
 
 def _decode_row_shard(
-    rows: int, num_requests: int, world_size: int, rank: int
+    rows: int,
+    num_requests: int,
+    world_size: int,
+    rank: int,
+    *,
+    split_single_request: bool = False,
 ) -> tuple[int, int, int] | None:
     """Rows `[start, end)` that `rank` scores in a pure-decode step and
     the rows of a full share, or None when the step stays replicated.
 
-    Each rank takes `ceil(num_requests / world_size)` whole requests in
-    order, so the last ranks may take fewer or none. The split reads only
-    host state that every rank shares.
+    Each rank takes an equal share of whole requests or consecutive
+    verification rows, with a short or empty share on the last ranks.
+    The split reads only host state that every rank shares.
     """
-    if world_size < 2 or num_requests < ROW_SHARD_MIN_REQUESTS or rows % num_requests:
+    if world_size < 2 or num_requests == 0 or rows % num_requests:
         return None
-    per_request = rows // num_requests
-    share = -(-num_requests // world_size)
-    first = min(rank * share, num_requests)
-    last = min(first + share, num_requests)
-    return first * per_request, last * per_request, share * per_request
+    if num_requests == 1 and (not split_single_request or rows <= 1):
+        return None
+    groups = rows if num_requests == 1 else num_requests
+    rows_per_group = rows // groups
+    share = -(-groups // world_size)
+    first = min(rank * share, groups)
+    last = min(first + share, groups)
+    return first * rows_per_group, last * rows_per_group, share * rows_per_group
 
 
 def _decode_rows_topk(
@@ -471,8 +503,7 @@ def _decode_rows_topk(
     end: int,
     num_requests: int,
 ) -> None:
-    """Top-k of decode rows `[start, end)`, whole requests, into
-    `topk_out`."""
+    """Top-k of decode rows `[start, end)` into `topk_out`."""
     rows = end - start
     lens = decode.seq_lens[start:end]
     row_lens = lens.reshape(-1)
@@ -505,7 +536,7 @@ def _decode_rows_topk(
         return
     # A uniform step's tokens of one request share their keys: score them in
     # one CTA (their rows are consecutive and their block tables equal).
-    group = decode.write_max_decode_len
+    group = min(rows, decode.write_max_decode_len)
     if not (
         decode.decode_is_uniform
         and group > 1
@@ -516,8 +547,13 @@ def _decode_rows_topk(
     if rows == 0:
         return
     candidate_out = candidates if own and candidate_write else None
+    small_batch = own and rows <= _SMALL_TOPK_BATCH_ROWS
     row_bytes = _dense_decode_row_bytes(
-        max_model_len, topk_tokens, candidate_out, candidate_block_size
+        max_model_len,
+        topk_tokens,
+        candidate_out,
+        candidate_block_size,
+        small_batch=small_batch,
     )
     chunk_rows = min(rows, _dense_decode_chunk_rows(row_bytes))
     if chunk_rows < group:
@@ -548,9 +584,13 @@ def _decode_rows_topk(
         if own:
             if candidate_out is not None:
                 decode_topk(
-                    logits, row_lens[part], candidate_out[part], candidate_block_size
+                    logits,
+                    row_lens[part],
+                    candidate_out[part],
+                    candidate_block_size,
+                    small_batch=small_batch,
                 )
-            decode_topk(logits, row_lens[part], topk_out[part])
+            decode_topk(logits, row_lens[part], topk_out[part], small_batch=small_batch)
         else:
             _select(
                 logits,
