@@ -7,7 +7,6 @@ per logit instead of Gumbel-max's hash and two logs; temperature 0 is argmax."""
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.triton_utils import LOG2E, tl, triton
@@ -19,6 +18,10 @@ from vllm.v1.worker.gpu.sample.gumbel import (
 
 _BLOCK_SIZE = 2048
 _LOG2E = tl.constexpr(LOG2E)
+_PACKED_EMPTY = tl.constexpr(-(2**63))
+_INT32_MAX = tl.constexpr(0x7FFFFFFF)
+_GREEDY_PACKET_FLOATS = 4
+_GREEDY_PACKET_STRIDE = tl.constexpr(_GREEDY_PACKET_FLOATS)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -34,9 +37,9 @@ def init_greedy_markov_gather(
     from ..specialized_decode.ampere.all_reduce import FRAGMENT_BYTES, MAX_ROWS
     from ..specialized_decode.ampere.columns import supports_column_gathers
 
-    row_bytes = triton.cdiv(vocab_shard, _BLOCK_SIZE) * 2 * torch.float32.itemsize
+    row_bytes = _GREEDY_PACKET_FLOATS * torch.float32.itemsize
     if (
-        not row_bytes
+        vocab_shard <= 0
         or row_bytes % FRAGMENT_BYTES
         or not supports_column_gathers(vllm_config)
     ):
@@ -45,63 +48,143 @@ def init_greedy_markov_gather(
     return AmpereAllGather(group.device_group, row_bytes, MAX_ROWS, group.device)
 
 
-@triton.jit(do_not_specialize=["step"])
-def _greedy_markov_partials(
-    base,
-    bias,
-    packets,
+@triton.jit
+def _monotone_f32_bits(val):
+    """Order-preserving int32 key for non-NaN float32 values."""
+    bits = val.to(tl.int32, bitcast=True)
+    return tl.where(bits < 0, bits ^ _INT32_MAX, bits)
+
+
+@triton.jit(do_not_specialize=["step", "rows"])
+def _greedy_markov_gemm_blockmax(
+    prev_ptr,
+    embedding_ptr,
+    weight_ptr,
+    base_ptr,
+    part_ptr,
+    stride_emb_v,
+    stride_w_n,
+    stride_base_b,
+    stride_base_s,
     step,
-    steps: tl.constexpr,
-    vocab: tl.constexpr,
-    stride: tl.constexpr,
-    blocks: tl.constexpr,
-    block: tl.constexpr,
+    rows,
+    VOCAB: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_R: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b_group = tl.program_id(1)
+    nblk = tl.num_programs(0)
+    offs_b = b_group * BLOCK_B + tl.arange(0, BLOCK_B)
+    bmask = offs_b < rows
+    toks = tl.load(prev_ptr + offs_b, mask=bmask, other=0).to(tl.int64)
+
+    offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    nmask = offs_n < VOCAB
+    acc = tl.zeros([BLOCK_B, BLOCK_N], dtype=tl.float32)
+    for r0 in range(0, RANK, BLOCK_R):
+        offs_r = r0 + tl.arange(0, BLOCK_R)
+        if EVEN_R:
+            e = tl.load(
+                embedding_ptr + toks[:, None] * stride_emb_v + offs_r[None, :],
+                mask=bmask[:, None],
+                other=0.0,
+            )
+            w = tl.load(
+                weight_ptr
+                + offs_n[:, None].to(tl.int64) * stride_w_n
+                + offs_r[None, :],
+                mask=nmask[:, None],
+                other=0.0,
+            )
+        else:
+            rmask = offs_r < RANK
+            e = tl.load(
+                embedding_ptr + toks[:, None] * stride_emb_v + offs_r[None, :],
+                mask=bmask[:, None] & rmask[None, :],
+                other=0.0,
+            )
+            w = tl.load(
+                weight_ptr
+                + offs_n[:, None].to(tl.int64) * stride_w_n
+                + offs_r[None, :],
+                mask=nmask[:, None] & rmask[None, :],
+                other=0.0,
+            )
+        acc = tl.dot(e, tl.trans(w), acc=acc, out_dtype=tl.float32)
+
+    ety = base_ptr.dtype.element_ty
+    prod = acc.to(ety).to(tl.float32)
+    base = tl.load(
+        base_ptr
+        + offs_b[:, None].to(tl.int64) * stride_base_b
+        + step * stride_base_s
+        + offs_n[None, :],
+        mask=bmask[:, None] & nmask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    # Match the materialized BF16 addition before comparing logits.
+    val = (prod + base).to(ety).to(tl.float32)
+    val = tl.where(nmask[None, :] & (val == val), val, -float("inf"))
+    val = tl.where(val == 0.0, 0.0, val)
+    packed = (_monotone_f32_bits(val).to(tl.int64) << 32) | (
+        (_INT32_MAX - offs_n[None, :]).to(tl.int64)
+    )
+    tl.store(part_ptr + offs_b * nblk + pid, tl.max(packed, axis=1), mask=bmask)
+
+
+@triton.jit(do_not_specialize=["nblk"])
+def _greedy_markov_reduce_local(
+    part_ptr,
+    packet_ptr,
+    nblk,
+    BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    part = tl.program_id(1)
-    col = part * block + tl.arange(0, block)
-    a = tl.load(base + (row * steps + step) * stride + col, col < vocab, 0)
-    b = tl.load(bias + row * vocab + col, col < vocab, 0)
-    # Match the materialized BF16 addition before comparing logits.
-    value = (a.to(tl.float32) + b.to(tl.float32)).to(a.dtype).to(tl.float32)
-    value = tl.where((col < vocab) & (value == value), value, -float("inf"))
-    maximum, index = tl.max(value, axis=0, return_indices=True)
-    packet = packets + (row * blocks + part) * 2
-    tl.store(packet, maximum)
-    tl.store(packet + 1, (part * block + index).to(tl.float32))
+    k = tl.arange(0, BLOCK_K)
+    packed = tl.load(part_ptr + row * nblk + k, mask=k < nblk, other=_PACKED_EMPTY)
+    best = tl.max(packed, axis=0)
+    high = best >> 32
+    low = best - (high << 32)
+    bits = high.to(tl.int32)
+    bits = tl.where(bits < 0, bits ^ _INT32_MAX, bits)
+    val = bits.to(tl.float32, bitcast=True)
+    idx = (_INT32_MAX - low).to(tl.int32).to(tl.float32)
+    pkt = packet_ptr + row * _GREEDY_PACKET_STRIDE
+    tl.store(pkt, val)
+    tl.store(pkt + 1, idx)
+    tl.store(pkt + 2, 0.0)
+    tl.store(pkt + 3, 0.0)
 
 
 @triton.jit(do_not_specialize=["step", "rows"])
 def _greedy_markov_finish(
     packets,
     tokens,
-    embedding,
-    next_embedding,
+    next_tokens,
     step,
     rows,
     steps: tl.constexpr,
     token_row_stride: tl.constexpr,
     token_step_stride: tl.constexpr,
     vocab: tl.constexpr,
-    width: tl.constexpr,
-    blocks: tl.constexpr,
-    parts: tl.constexpr,
+    tp_size: tl.constexpr,
     block: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    part = tl.arange(0, block)
-    packet = packets + ((part // blocks * rows + row) * blocks + part % blocks) * 2
-    values = tl.load(packet, part < parts, -float("inf"))
-    # Packets are ordered by rank and then by block, in global vocab order.
+    rank = tl.arange(0, block)
+    packet = packets + (rank * rows + row) * _GREEDY_PACKET_STRIDE
+    values = tl.load(packet, rank < tp_size, -float("inf"))
+    # Ranks are ordered in global vocab order so left tie-break picks lowest id.
     winner = tl.argmax(values, axis=0, tie_break_left=True)
-    rank = winner // blocks
-    selected = packets + ((rank * rows + row) * blocks + winner % blocks) * 2
-    token = tl.load(selected + 1).to(tl.int64) + rank * vocab
+    selected = packets + (winner * rows + row) * _GREEDY_PACKET_STRIDE
+    token = tl.load(selected + 1).to(tl.int64) + winner.to(tl.int64) * vocab
     tl.store(tokens + row * token_row_stride + step * token_step_stride, token)
     if step + 1 < steps:
-        d = tl.arange(0, triton.next_power_of_2(width))
-        embed = tl.load(embedding + token * width + d, d < width, 0)
-        tl.store(next_embedding + row * width + d, embed, d < width)
+        tl.store(next_tokens + row, token)
 
 
 def greedy_markov_vocab_parallel(
@@ -114,31 +197,56 @@ def greedy_markov_vocab_parallel(
     gather: "AmpereAllGather | None" = None,
 ) -> None:
     """Sample from equal, contiguous BF16 vocab shards in global vocab order."""
+    assert embedding.stride(-1) == 1 and bias_weight_shard.stride(-1) == 1
     rows, steps = tokens.shape
     vocab = base.shape[-1]
-    blocks = triton.cdiv(vocab, _BLOCK_SIZE)
-    parts = blocks * tp_size
+    rank_dim = embedding.shape[1]
+    block_b = 16 if rows <= 16 else 32
+    block_n = 64 if rows <= 16 else 128
+    block_r = min(64, triton.next_power_of_2(max(rank_dim, 16)))
+    even_r = rank_dim % block_r == 0
+    nblk = triton.cdiv(vocab, block_n)
+    part_buf = base.new_empty((rows, nblk), dtype=torch.int64)
     if gather is not None and rows <= gather.capacity:
-        gathered = base.new_empty((tp_size * rows, 2 * blocks), dtype=torch.float32)
+        gathered = base.new_empty(
+            (tp_size * rows, _GREEDY_PACKET_FLOATS), dtype=torch.float32
+        )
         packets = gathered.narrow(0, gather.rank * rows, rows)
     else:
         gather = None
-        packets = base.new_empty((rows, 2 * blocks), dtype=torch.float32)
-    embed = F.embedding(anchors, embedding)
-    next_embed = torch.empty_like(embed)
+        packets = base.new_empty((rows, _GREEDY_PACKET_FLOATS), dtype=torch.float32)
+    next_tokens = anchors.new_empty(rows)
+    prev_tokens = anchors
+    block_k = triton.next_power_of_2(nblk)
+    block_tp = triton.next_power_of_2(tp_size)
     for step in range(steps):
-        bias = F.linear(embed, bias_weight_shard)
-        _greedy_markov_partials[(rows, blocks)](
+        _greedy_markov_gemm_blockmax[(nblk, triton.cdiv(rows, block_b))](
+            prev_tokens,
+            embedding,
+            bias_weight_shard,
             base,
-            bias,
-            packets,
-            step,
-            steps,
-            vocab,
+            part_buf,
+            embedding.stride(0),
+            bias_weight_shard.stride(0),
+            base.stride(0) * steps,
             base.stride(0),
-            blocks,
-            _BLOCK_SIZE,
-            num_warps=2,
+            step,
+            rows,
+            VOCAB=vocab,
+            RANK=rank_dim,
+            BLOCK_R=block_r,
+            BLOCK_B=block_b,
+            BLOCK_N=block_n,
+            EVEN_R=even_r,
+            num_warps=4,
+            num_stages=3,
+        )
+        _greedy_markov_reduce_local[(rows,)](
+            part_buf,
+            packets,
+            nblk,
+            BLOCK_K=block_k,
+            num_warps=4,
         )
         if gather is not None:
             gather(packets, gathered)
@@ -147,21 +255,18 @@ def greedy_markov_vocab_parallel(
         _greedy_markov_finish[(rows,)](
             gathered,
             tokens,
-            embedding,
-            next_embed,
+            next_tokens,
             step,
             rows,
             steps,
             tokens.stride(0),
             tokens.stride(1),
             vocab,
-            embedding.shape[1],
-            blocks,
-            parts,
-            triton.next_power_of_2(parts),
-            num_warps=4,
+            tp_size,
+            block_tp,
+            num_warps=1,
         )
-        embed = next_embed
+        prev_tokens = next_tokens
 
 
 @triton.jit(do_not_specialize=["step"])
