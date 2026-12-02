@@ -204,6 +204,7 @@ class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
             block_table.stride(0),
             self.expanded_block_table_buffer.stride(0),
             BLOCK_COLS=block_table.shape[1],
+            BLOCK_SIZE=self.kv_cache_spec.block_size,
             num_warps=4,
         )
         seq_lens = self.decode_seq_lens_buffer[:num_decode_tokens]

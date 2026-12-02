@@ -176,6 +176,52 @@ def test_fused_indexer_decode_metadata(query_lens, padding):
     torch.testing.assert_close(per_req[:reqs], lengths)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
+def test_fused_indexer_decode_metadata_copies_live_blocks():
+    from vllm.v1.attention.ops.metadata import _indexer_decode_metadata_kernel
+
+    block_size, width = 64, 16384
+    qsl = torch.tensor([0, 6], device=DEVICE_TYPE, dtype=torch.int32)
+    seq = qsl.new_tensor([block_size * width])
+    bt = torch.arange(1, width + 1, device=DEVICE_TYPE, dtype=torch.int32)[None, :]
+    out_bt = qsl.new_full((7, width), -99)
+    out_seq, out_lens, indices = (qsl.new_empty(7) for _ in range(3))
+    per_req = qsl.new_empty(1)
+
+    def run():
+        _indexer_decode_metadata_kernel[(7,)](
+            qsl,
+            seq,
+            bt,
+            out_seq,
+            out_bt,
+            out_lens,
+            indices,
+            per_req,
+            1,
+            7,
+            7,
+            bt.stride(0),
+            out_bt.stride(0),
+            BLOCK_COLS=width,
+            BLOCK_SIZE=block_size,
+            num_warps=4,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for length in (block_size * width, block_size * 4096 + 1, block_size):
+        seq.fill_(length)
+        out_bt.fill_(-99)
+        graph.replay()
+        cols = (length + block_size - 1) // block_size
+        torch.testing.assert_close(out_bt[:6, :cols], bt[:, :cols].expand(6, -1))
+        assert (out_bt[:6, cols:] == -99).all()
+        assert out_seq[6] == 0 and out_bt[6, 0] == 0
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_indexer_draft_decode_metadata_update_is_capture_safe():
     if not indexer_module.has_deep_gemm():

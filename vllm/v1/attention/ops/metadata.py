@@ -75,9 +75,11 @@ def _indexer_decode_metadata_kernel(
     input_stride,
     output_stride,
     BLOCK_COLS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr = 0,
 ):
     token = tl.program_id(0)
-    cols = tl.arange(0, triton.next_power_of_2(BLOCK_COLS))
+    WIDTH: tl.constexpr = triton.next_power_of_2(BLOCK_COLS)
+    TILE: tl.constexpr = min(WIDTH, 4096) if BLOCK_SIZE else WIDTH
     actual_tokens = tl.load(query_start_loc + num_reqs)
     if token < num_tokens:
         req = _token_request(query_start_loc, tl.full((1,), token, tl.int32), num_reqs)
@@ -92,16 +94,25 @@ def _indexer_decode_metadata_kernel(
         tl.store(
             indices + token, tl.where(valid, req, num_reqs + token - actual_tokens)
         )
-        blocks = tl.load(
-            block_table + req.to(tl.int64) * input_stride + cols,
-            valid & (cols < BLOCK_COLS),
-            other=0,
-        )
-        tl.store(
-            output_block_table + token.to(tl.int64) * output_stride + cols,
-            blocks,
-            cols < BLOCK_COLS,
-        )
+        num_cols = BLOCK_COLS
+        if BLOCK_SIZE:
+            # Grouped SM80 logits read the first row's table through the last
+            # token of the request. Padding rows have no live keys.
+            num_cols = tl.where(
+                valid, tl.minimum(BLOCK_COLS, tl.cdiv(seq, BLOCK_SIZE)), 1
+            )
+        for offset in range(0, num_cols, TILE):
+            cols = offset + tl.arange(0, TILE)
+            blocks = tl.load(
+                block_table + req.to(tl.int64) * input_stride + cols,
+                valid & (cols < num_cols),
+                other=0,
+            )
+            tl.store(
+                output_block_table + token.to(tl.int64) * output_stride + cols,
+                blocks,
+                cols < num_cols,
+            )
     else:
         tail = num_tokens + (token - num_tokens) * 256 + tl.arange(0, 256)
         tl.store(output_seq_lens + tail, 0, tail < capacity)
