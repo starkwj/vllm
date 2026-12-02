@@ -94,8 +94,9 @@ class WorkspaceManager:
     def lock(self) -> None:
         """Lock the workspace to prevent growth or new persistent resources.
 
-        Larger scratch requests and new persistent resources raise an assertion
-        error. Existing resources retain their storage throughout execution.
+        Larger scratch requests and, by default, new persistent resources raise
+        an assertion error. Existing resources retain their storage throughout
+        execution.
         """
         self._locked = True
         if envs.VLLM_DEBUG_WORKSPACE:
@@ -141,14 +142,21 @@ class WorkspaceManager:
         ubatch = dbo_current_ubatch_id() if self._num_ubatches > 1 else 0
         return ubatch * self._num_lanes + lane
 
-    def get_persistent_resource(self, key: Hashable, factory: Callable[[], T]) -> T:
+    def get_persistent_resource(
+        self,
+        key: Hashable,
+        factory: Callable[[], T],
+        *,
+        allow_locked_eager_init: bool = False,
+    ) -> T:
         """Return the resource cached for `key` in the current ubatch and lane.
 
         The first request calls `factory` and stores its result for the lifetime
         of this manager. Later requests return the same object without calling
         the factory again. Each ubatch/lane pair has a separate cache. Once the
         manager is locked, requesting a key missing from that cache raises an
-        AssertionError.
+        AssertionError. Fixed-size CUDA resources may opt in to late eager
+        initialization with `allow_locked_eager_init`.
 
         Keys must identify the resource type and configuration. Callers must not
         resize or replace tensor storage held by a cached resource once the
@@ -161,7 +169,9 @@ class WorkspaceManager:
         """
         resources = self._persistent_resources[self._get_workspace_id()]
         if key not in resources:
-            if self._locked:
+            if self._locked and not (
+                allow_locked_eager_init and not torch.cuda.is_current_stream_capturing()
+            ):
                 raise AssertionError(
                     f"Workspace is locked but {key!r} was not allocated during "
                     "warmup for the current ubatch and lane."
@@ -176,12 +186,14 @@ class WorkspaceManager:
         dtype: torch.dtype,
         *,
         zero_init: bool = False,
+        allow_locked_eager_init: bool = False,
     ) -> torch.Tensor:
         """Get a fixed-shape tensor, optionally zeroed on first allocation only."""
         factory = torch.zeros if zero_init else torch.empty
         workspace = self.get_persistent_resource(
             (torch.Tensor, key),
             lambda: factory(shape, dtype=dtype, device=self._device),
+            allow_locked_eager_init=allow_locked_eager_init,
         )
         if workspace.shape != shape or workspace.dtype != dtype:
             raise ValueError(

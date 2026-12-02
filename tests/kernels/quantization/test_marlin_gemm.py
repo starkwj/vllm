@@ -406,6 +406,17 @@ def test_marlin_persistent_locks_cuda_graph_streams(workspace_init):
             assert compute_max_diff(output, x @ w_ref) < 0.04
             assert torch.count_nonzero(lock) == 0
 
+    late_stream = torch.cuda.Stream()
+    late_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(late_stream):
+        output = run(inputs[0])
+        late_lock = get_marlin_workspace(inputs[0].device)
+        assert get_marlin_workspace(inputs[0].device) is late_lock
+    torch.cuda.current_stream().wait_stream(late_stream)
+    assert all(late_lock.data_ptr() != lock.data_ptr() for lock in locks)
+    assert compute_max_diff(output, inputs[0] @ w_ref) < 0.04
+    assert torch.count_nonzero(late_lock) == 0
+
 
 def test_marlin_gemm_subset_input():
     quant_type = scalar_types.uint4b8

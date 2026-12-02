@@ -433,6 +433,7 @@ def get_marlin_workspace(device: torch.device) -> torch.Tensor:
         (num_compute_units(device.index) * MARLIN_MAX_BLOCKS_PER_SM,),
         torch.int,
         zero_init=True,
+        allow_locked_eager_init=True,
     )
 
 
