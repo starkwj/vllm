@@ -133,7 +133,10 @@ def bf16_mxfp8_linear_method_cls() -> type[ModelOptLinearMethod]:
             assert isinstance(weight, torch.Tensor)
             assert isinstance(scales, torch.Tensor)
             packed = None
-            if self.config.bmm_batch_size is None:
+            bmm_batch_size = getattr(
+                layer, "bmm_batch_size", self.config.bmm_batch_size
+            )
+            if bmm_batch_size in (None, 1):
                 packed = pack_for_gemv(weight.data, scales.data)
             super().process_weights_after_loading(layer)
             if self.gemv is not None:

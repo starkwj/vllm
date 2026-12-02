@@ -129,6 +129,14 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
     swa_backend_cls = AmpereSWABackend
     compressor_cls = AmpereCompressor
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        if self.n_local_groups == 1:
+            # A single local head group is a 2-D linear projection; keep
+            # DecodeGemvMxfp8LinearKernel instead of replacing it with a BMM kernel.
+            self.wo_a.is_bmm = False
+            self.wo_a.bmm_batch_size = None
+
     @property
     def packed_kv_cache_dtype(self) -> CacheDType:
         """The NVFP4 compressed record, as on SM100's mega attention."""
@@ -154,20 +162,22 @@ class DeepseekV41AmpereAttention(DeepseekV4Attention):
         attn_out: "torch.Tensor | QuantizedActivation",
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        """`wo_a` per head group as a BF16 batched GEMM, then `wo_b`.
+        """`wo_a` per head group (linear/FP8 GEMV for one local group, else BF16
+        batched GEMM), then `wo_b`.
 
-        `forward_mqa` already applied the inverse RoPE. `wo_a` is the
-        MXFP8 emulation kernel's BF16 weight `[groups * o_lora_rank, K]`.
+        `forward_mqa` already applied the inverse RoPE.
         """
         assert isinstance(attn_out, torch.Tensor)
+        num_tokens = attn_out.shape[0]
+        groups = self.n_local_groups
+        if groups == 1:
+            return self._wo_b_proj(self.wo_a(attn_out.view(num_tokens, -1)))
         weight = self.wo_a.weight
         assert isinstance(weight, torch.Tensor)
         assert weight.dtype == torch.bfloat16, (
             "the SM80 wo_a needs the BF16 weight the MXFP8 emulation kernel "
             "dequantizes at load (VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD=1)"
         )
-        num_tokens = attn_out.shape[0]
-        groups = self.n_local_groups
         o = attn_out.view(num_tokens, groups, -1).transpose(0, 1)
         z = torch.bmm(o, weight.view(groups, self.o_lora_rank, -1).transpose(1, 2))
         return self._wo_b_proj(z.transpose(0, 1).reshape(num_tokens, -1))

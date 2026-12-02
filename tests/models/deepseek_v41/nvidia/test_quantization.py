@@ -247,8 +247,7 @@ def test_gemv_linear_declines(monkeypatch, case):
     if case != "bmm":
         packed = quantization.pack_for_gemv(layer.weight.data, layer.weight_scale.data)
         assert packed is None
-    # A batched layer (wo_a) never gets a packed copy; its 2-D weight here
-    # only stands in for the real [B, N, K] one.
+    # Multi-group batched layers (wo_a with >1 group) decline a packed copy.
     kernel = _linear_kernel(
         monkeypatch, layer, bmm_batch_size=2 if case == "bmm" else None
     )
@@ -257,6 +256,56 @@ def test_gemv_linear_declines(monkeypatch, case):
     x = torch.randn(6, k, dtype=torch.bfloat16, device="cuda")
     got = kernel.apply_weights(layer, x)
     assert torch.equal(got, torch.nn.functional.linear(x, layer.weight))
+
+
+@needs_sm80
+def test_gemv_single_group_wo_a(monkeypatch):
+    """Single-group `wo_a` (TP8) clears `is_bmm`, packs the FP8 GEMV, and uses
+    it via `_o_proj`, while multi-group `wo_a` preserves BMM and skips GEMV."""
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.attention import (
+        DeepseekV41AmpereAttention,
+    )
+
+    for groups in (1, 2):
+
+        def fake_super_init(self, *, _g=groups):
+            self.n_local_groups = _g
+            self.wo_a = SimpleNamespace(is_bmm=True, bmm_batch_size=_g)
+
+        monkeypatch.setattr(DeepseekV4Attention, "__init__", fake_super_init)
+        inst = DeepseekV41AmpereAttention()
+        assert inst.wo_a.is_bmm is (groups != 1)
+        assert inst.wo_a.bmm_batch_size == (None if groups == 1 else groups)
+
+    n, k = 128, 256
+    layer = _mxfp8_layer(n, k, seed=2)
+    kernel = _linear_kernel(monkeypatch, layer, bmm_batch_size=None)
+    layer.bmm_batch_size = 1
+    kernel.process_weights_after_loading(layer)
+    assert kernel.gemv is not None
+
+    multi = _mxfp8_layer(2 * n, k, seed=3)
+    multi_kernel = _linear_kernel(monkeypatch, multi, bmm_batch_size=None)
+    multi.bmm_batch_size = 2
+    multi_kernel.process_weights_after_loading(multi)
+    assert multi_kernel.gemv is None
+
+    attn = SimpleNamespace(
+        n_local_groups=1,
+        o_lora_rank=n,
+        wo_a=lambda x: kernel.apply_weights(layer, x),
+        _wo_b_proj=lambda z: z,
+    )
+    for m in (6, quantization.GEMV_MAX_ROWS + 4):
+        x = torch.randn(m, 1, k, dtype=torch.bfloat16, device="cuda")
+        got = DeepseekV41AmpereAttention._o_proj(
+            attn, x, torch.arange(m, device="cuda")
+        )
+        want = torch.bmm(x.transpose(0, 1), layer.weight.view(1, n, k).transpose(1, 2))
+        torch.testing.assert_close(
+            got, want.transpose(0, 1).reshape(m, n), atol=2e-2, rtol=2e-2
+        )
 
 
 @needs_sm80
