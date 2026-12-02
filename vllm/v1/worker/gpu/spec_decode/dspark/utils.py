@@ -152,5 +152,7 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         speculative_config.draft_lm_head_quantization,
         can_share=draft_output_vocab_size == target_vocab_size,
     )
+    if hasattr(draft_model, "prepare_draft_lm_head"):
+        draft_model.prepare_draft_lm_head()
 
     return draft_model

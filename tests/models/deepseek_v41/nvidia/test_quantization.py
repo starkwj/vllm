@@ -309,6 +309,52 @@ def test_gemv_single_group_wo_a(monkeypatch):
 
 
 @needs_sm80
+def test_marlin_fp8_draft_head_pads_and_dispatches():
+    """MarlinFp8DraftHead handles non-64-aligned shards (e.g. TP8 16160),
+    captures in CUDA graphs, and falls back to BF16 above DRAFT_HEAD_FP8_MAX_ROWS."""
+    from vllm.models.deepseek_v41.nvidia.dspark import DSparkDeepseekV4ForCausalLM
+    from vllm.models.deepseek_v41.nvidia.ops.fp8_draft_head import (
+        DRAFT_HEAD_FP8_MAX_ROWS,
+        MarlinFp8DraftHead,
+    )
+
+    n, k = 160, 256  # 160 % 64 != 0, mirrors TP8 N=16160
+    torch.manual_seed(0)
+    weight = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.05
+    fp8_head = MarlinFp8DraftHead(weight)
+    assert fp8_head.padded_n == 192
+
+    x = torch.randn(10, k, dtype=torch.bfloat16, device="cuda")
+    ref = torch.nn.functional.linear(x, weight)
+    got = fp8_head(x)
+    assert got.shape == (10, n) and got.is_contiguous()
+    assert torch.nn.functional.cosine_similarity(got.float(), ref.float()).min() > 0.999
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_out = fp8_head(x)
+    graph.replay()
+    assert torch.equal(graph_out, got)
+
+    fallback_calls: list[int] = []
+    draft = object.__new__(DSparkDeepseekV4ForCausalLM)
+    draft._fp8_draft_head = fp8_head
+    draft.model = SimpleNamespace(norm=lambda h: h)
+    draft.lm_head = None
+    draft.logits_processor = lambda _head, h, skip_gather=False: (
+        fallback_calls.append(h.shape[0]) or torch.nn.functional.linear(h, weight)
+    )
+    small = draft.compute_draft_logits_local(x)
+    assert fallback_calls == [] and torch.equal(small, got)
+    large_x = torch.randn(
+        DRAFT_HEAD_FP8_MAX_ROWS + 4, k, dtype=torch.bfloat16, device="cuda"
+    )
+    large = draft.compute_draft_logits_local(large_x)
+    assert fallback_calls == [DRAFT_HEAD_FP8_MAX_ROWS + 4]
+    assert torch.equal(large, torch.nn.functional.linear(large_x, weight))
+
+
+@needs_sm80
 def test_gemv_linear_reload(monkeypatch):
     """A reload of the weights (reload_weights: the FP8 parameters again,
     `process_weights_after_loading` again, the processed parameters copied

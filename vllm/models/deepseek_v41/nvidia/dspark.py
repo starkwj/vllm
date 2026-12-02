@@ -32,6 +32,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -71,6 +72,10 @@ from .model import (
     make_deepseek_v4_expert_params_mapping,
     maybe_init_gemm_rs,
     prepare_mega_gate_routing_metadata,
+)
+from .ops.fp8_draft_head import (
+    DRAFT_HEAD_FP8_MAX_ROWS,
+    MarlinFp8DraftHead,
 )
 from .ops.fused_markov import (
     FusedMarkovSampler,
@@ -461,7 +466,40 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             )
             self.sample_sequential = self._sample_greedy_vocab_parallel
 
+        self._allow_fp8_draft_head = (
+            is_ampere()
+            and not envs.VLLM_BATCH_INVARIANT
+            and vllm_config.lora_config is None
+        )
+        self._fp8_draft_head: MarlinFp8DraftHead | None = None
         self.set_moe_parameters()
+
+    def prepare_draft_lm_head(self) -> None:
+        """Build a private SM80 Marlin W8A16 FP8 copy of the shared lm_head for
+        low-batch draft logits, leaving the target BF16 head untouched."""
+        if not self._allow_fp8_draft_head or self._fp8_draft_head is not None:
+            return
+        head = getattr(self, "lm_head", None)
+        processor = self.logits_processor
+        if (
+            head is None
+            or not isinstance(
+                getattr(head, "quant_method", None),
+                (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
+            )
+            or getattr(head, "bias", None) is not None
+            or not isinstance(getattr(head, "weight", None), torch.Tensor)
+            or not head.weight.is_cuda
+            or head.weight.dtype != torch.bfloat16
+            or head.weight.ndim != 2
+            or head.weight.shape[1] % 128 != 0
+            or processor.scale != 1.0
+            or processor.soft_cap is not None
+            or processor.logits_as_input
+            or processor.head_dtype not in (None, torch.bfloat16)
+        ):
+            return
+        self._fp8_draft_head = MarlinFp8DraftHead(head.weight.data)
 
     def set_moe_parameters(self) -> None:
         collect_moe_layers(
@@ -524,16 +562,37 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         step = None if decode is None else decode.plan(positions)
         return self.model(input_ids, positions, inputs_embeds, decode_step=step)
 
+    def _fp8_draft_logits_local(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor | None:
+        fp8_head = self._fp8_draft_head
+        if (
+            fp8_head is not None
+            and 0 < hidden_states.shape[0] <= DRAFT_HEAD_FP8_MAX_ROWS
+            and hidden_states.dtype == fp8_head.dtype
+        ):
+            return fp8_head(self.model.norm(hidden_states))
+        return None
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Base logits U_k = lm_head(norm(head_hidden))."""
         return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Full-vocab draft: base logits, no d2t scatter.
+        local = self._fp8_draft_logits_local(hidden_states)
+        if local is not None:
+            logits = self.logits_processor._gather_logits(local)
+            if logits is not None:
+                logits = logits[..., : self.logits_processor.org_vocab_size]
+            return logits
         return self.compute_logits(hidden_states)
 
     def compute_draft_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This TP rank's vocab shard of compute_draft_logits, not gathered."""
+        local = self._fp8_draft_logits_local(hidden_states)
+        if local is not None:
+            return local
         return self.logits_processor(
             self.lm_head, self.model.norm(hidden_states), skip_gather=True
         )
