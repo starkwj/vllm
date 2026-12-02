@@ -105,8 +105,6 @@ from .mhc import (
     HC,
     PostCollapse,
     _select_first_stream,
-    bf16_high,
-    bf16_low,
     fma,
     pack,
     pack_bf16x2,
@@ -177,10 +175,49 @@ def store_fragment(address: Int64, words: list) -> None:
     store_global_u32x4(Int64(address), [Uint32(word) for word in words], volatile=True)
 
 
+@dsl_user_op
+def _store_relaxed_sys_u32x4(
+    address: Int64,
+    w0: Uint32,
+    w1: Uint32,
+    w2: Uint32,
+    w3: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    _asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Uint32(w0).ir_value(loc=loc, ip=ip),
+            Uint32(w1).ir_value(loc=loc, ip=ip),
+            Uint32(w2).ir_value(loc=loc, ip=ip),
+            Uint32(w3).ir_value(loc=loc, ip=ip),
+        ],
+        "st.relaxed.sys.global.v4.u32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        True,
+        loc,
+        ip,
+    )
+
+
+def store_fragment_relaxed(address: Int64, words: list) -> None:
+    """System-scope relaxed 16-byte peer store for coalesced pushes."""
+    _store_relaxed_sys_u32x4(
+        Int64(address),
+        Uint32(words[0]),
+        Uint32(words[1]),
+        Uint32(words[2]),
+        Uint32(words[3]),
+    )
+
+
 @cute.jit
-def poll(address: Int64, words: cute.Tensor):
-    """Wait until the slot at `address` holds no sentinel, read it into
-    `words` and reset it to the sentinel."""
+def poll_no_reset(address: Int64, words: cute.Tensor):
+    """Wait until the slot at `address` holds no sentinel and read it into
+    `words`, leaving sentinel reset for after the critical path."""
     fragment = load_fragment(address, volatile=True)
     for i in cutlass.range_constexpr(4):
         words[i] = fragment[i]
@@ -190,8 +227,6 @@ def poll(address: Int64, words: cute.Tensor):
         for i in cutlass.range_constexpr(4):
             words[i] = fragment[i]
         dirty = fragment_has_negative_zero(words)
-    sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR)
-    store_fragment(address, [sentinel] * 4)
 
 
 class TwoShotAllReduce:
@@ -202,6 +237,7 @@ class TwoShotAllReduce:
     """
 
     def __init__(self, hidden: int, world: int, capacity: int):
+        assert world in (2, 4, 8)
         assert hidden % (VEC * world) == 0
         self.hidden = hidden
         self.world = world
@@ -229,7 +265,11 @@ class TwoShotAllReduce:
         ctas: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(x, out, peers, generations, rank, rows).launch(
+        @cute.struct
+        class Storage:
+            sc: cute.struct.MemRange[Uint32, self.fragments * 4]
+
+        self.kernel(x, out, peers, generations, rank, rows, Storage).launch(
             grid=(ctas, 1, 1), block=[self.fragments, 1, 1], stream=stream
         )
 
@@ -242,10 +282,19 @@ class TwoShotAllReduce:
         generations: Int64,
         rank: Int32,
         rows: Int32,
+        Storage: cutlass.Constexpr,
     ):
         tid, _, _ = cute.arch.thread_idx()
         row, _, _ = cute.arch.block_idx()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(Storage)
+        sSc = storage.sc.get_tensor(cute.make_layout(self.fragments * 4))
         ctas, _, _ = cute.arch.grid_dim()
+        local = load_u64(peers + Int64(rank) * 8)
+        owner = tid // self.slice_fragments
+        owner_peer = load_u64(peers + Int64(owner) * 8)
+        frag_c = tid % self.slice_fragments
+        sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR)
         # Rows in increasing order, ``ctas`` apart (see the module docstring).
         while row < rows:
             generation_address = generations + Int64(row) * 4
@@ -254,12 +303,29 @@ class TwoShotAllReduce:
             partial = load_fragment(
                 x + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES
             )
-            self.reduce_row(partial, peers, rank, generation, row, tid, words)
+            self.scatter_coalesced(
+                partial, owner, owner_peer, rank, generation, row, tid, frag_c, sSc
+            )
+            ga_addr = self.reduce_gather_coalesced(
+                local,
+                owner,
+                owner_peer,
+                rank,
+                generation,
+                row,
+                tid,
+                frag_c,
+                sSc,
+                words,
+                sentinel,
+            )
             store_fragment(
                 out + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES,
                 [words[i] for i in range(4)],
             )
-            # Every thread has read the generation; advance it for the next call.
+            if owner != rank:
+                store_fragment(ga_addr, [sentinel] * 4)
+            # Every thread has read the generation and shared staging buffer.
             cute.arch.barrier()
             if tid == 0:
                 store_u32(
@@ -269,61 +335,108 @@ class TwoShotAllReduce:
             row += ctas
 
     @cute.jit
-    def reduce_row(
+    def scatter_coalesced(
         self,
         partial: list,
-        peers: Int64,
+        owner: Int32,
+        owner_peer: Int64,
         rank: Int32,
         generation: Int32,
         row: Int32,
         tid: Int32,
-        words: cute.Tensor,
+        frag_c: Int32,
+        sSc: cute.Tensor,
     ):
-        """The three phases for row `row` (one CTA), from thread `tid`'s
-        fragment of this rank's partial row (four packed words), leaving its
-        fragment of the reduced row in `words`."""
-        world = self.world
-        slice_fragments = self.slice_fragments
-        local = load_u64(peers + Int64(rank) * 8)
+        """Phase 1: push remote slices to peers and keep the local slice in SMEM."""
+        sanitized = [sanitize_negative_zero_u32(word) for word in partial]
+        if owner != rank:
+            store_fragment_relaxed(
+                owner_peer + self.scatter_slot(generation, rank, row, frag_c),
+                sanitized,
+            )
+        else:
+            for i in cutlass.range_constexpr(4):
+                sSc[tid * 4 + i] = sanitized[i]
 
-        # 1. Scatter: fragment tid of the row to the owner of its slice, at
-        # scatter slot [generation][source rank][row][fragment in slice].
-        owner = tid // slice_fragments
-        store_fragment(
-            load_u64(peers + Int64(owner) * 8)
-            + self.scatter_slot(generation, rank, row, tid % slice_fragments),
-            [sanitize_negative_zero_u32(word) for word in partial],
+    @cute.jit
+    def reduce_gather_coalesced(
+        self,
+        local: Int64,
+        owner: Int32,
+        owner_peer: Int64,
+        rank: Int32,
+        generation: Int32,
+        row: Int32,
+        tid: Int32,
+        frag_c: Int32,
+        sSc: cute.Tensor,
+        words: cute.Tensor,
+        sentinel: Uint32,
+    ) -> Int64:
+        """Phases 2-3: coalesced poll, tree reduction, push gather, return slot."""
+        sc_addr = local + self.scatter_slot(generation, owner, row, frag_c)
+        if owner != rank:
+            poll_no_reset(sc_addr, words)
+            for i in cutlass.range_constexpr(4):
+                sSc[tid * 4 + i] = words[i]
+        cute.arch.barrier()
+        s0 = unpack(
+            [sSc[(0 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
         )
-
-        # 2. Reduce: lane group tid // world takes fragment tid // world of
-        # this rank's slice, lane tid % world its copy from that source.
-        source = tid % world
-        poll(local + self.scatter_slot(generation, source, row, tid // world), words)
-        sums = [
-            bf16_low(words[i // 2]) if i % 2 == 0 else bf16_high(words[i // 2])
-            for i in range(VEC)
-        ]
-        offset = 1
-        for _ in cutlass.range_constexpr(world.bit_length() - 1):
-            sums = [
-                value + cute.arch.shuffle_sync_bfly(value, offset=offset)
-                for value in sums
-            ]
-            offset *= 2
+        s1 = unpack(
+            [sSc[(1 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
+        )
+        s01 = [s0[e] + s1[e] for e in range(VEC)]
+        if cutlass.const_expr(self.world >= 4):
+            s2 = unpack(
+                [sSc[(2 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
+            )
+            s3 = unpack(
+                [sSc[(3 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
+            )
+            s23 = [s2[e] + s3[e] for e in range(VEC)]
+            s0123 = [s01[e] + s23[e] for e in range(VEC)]
+            if cutlass.const_expr(self.world == 8):
+                s4 = unpack(
+                    [sSc[(4 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
+                )
+                s5 = unpack(
+                    [sSc[(5 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
+                )
+                s45 = [s4[e] + s5[e] for e in range(VEC)]
+                s6 = unpack(
+                    [sSc[(6 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
+                )
+                s7 = unpack(
+                    [sSc[(7 * self.slice_fragments + frag_c) * 4 + i] for i in range(4)]
+                )
+                s67 = [s6[e] + s7[e] for e in range(VEC)]
+                s4567 = [s45[e] + s67[e] for e in range(VEC)]
+                sums = [s0123[e] + s4567[e] for e in range(VEC)]
+            else:
+                sums = s0123
+        else:
+            sums = s01
         reduced = [
             sanitize_negative_zero_u32(pack_bf16x2(sums[2 * i], sums[2 * i + 1]))
             for i in range(4)
         ]
-        # The reduced fragment goes to rank `source` (each lane of the group
-        # serves one rank), at gather slot [generation][row][fragment].
-        store_fragment(
-            load_u64(peers + Int64(source) * 8)
-            + self.gather_slot(generation, row, rank * slice_fragments + tid // world),
-            reduced,
-        )
-
-        # 3. Gather: this thread's fragment of the reduced row.
-        poll(local + self.gather_slot(generation, row, tid), words)
+        if owner != rank:
+            store_fragment_relaxed(
+                owner_peer
+                + self.gather_slot(
+                    generation, row, rank * self.slice_fragments + frag_c
+                ),
+                reduced,
+            )
+            store_fragment(sc_addr, [sentinel] * 4)
+        ga_addr = local + self.gather_slot(generation, row, tid)
+        if owner != rank:
+            poll_no_reset(ga_addr, words)
+        else:
+            for i in cutlass.range_constexpr(4):
+                words[i] = reduced[i]
+        return ga_addr
 
     @cute.jit
     def scatter_slot(
@@ -378,6 +491,7 @@ class TwoShotAllReducePostCollapse(TwoShotAllReduce):
         @cute.struct
         class Storage:
             sums: cute.struct.MemRange[Float32, self.collapse.warps]
+            sc: cute.struct.MemRange[Uint32, self.fragments * 4]
 
         self.kernel(
             x,
@@ -423,25 +537,48 @@ class TwoShotAllReducePostCollapse(TwoShotAllReduce):
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
+        sSc = storage.sc.get_tensor(cute.make_layout(self.fragments * 4))
         ctas, _, _ = cute.arch.grid_dim()
+        local = load_u64(peers + Int64(rank) * 8)
+        owner = tid // self.slice_fragments
+        owner_peer = load_u64(peers + Int64(owner) * 8)
+        frag_c = tid % self.slice_fragments
+        sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR)
         # Rows in increasing order, ``ctas`` apart (see the module docstring).
         while row < rows:
             generation_address = generations + Int64(row) * 4
             generation = load_s32(generation_address)
-            # The row's streams, mixes and norm weight do not depend on the sum.
+            partial = load_fragment(
+                x + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES
+            )
+            # Push scatter before reading local mHC state so peer stores overlap.
+            self.scatter_coalesced(
+                partial, owner, owner_peer, rank, generation, row, tid, frag_c, sSc
+            )
             loaded = self.collapse.load_row(
                 residual, post, comb, pre, pre_stride, weight, row, tid
             )
             words = cute.make_rmem_tensor(cute.make_layout(4), Uint32)
-            partial = load_fragment(
-                x + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES
+            ga_addr = self.reduce_gather_coalesced(
+                local,
+                owner,
+                owner_peer,
+                rank,
+                generation,
+                row,
+                tid,
+                frag_c,
+                sSc,
+                words,
+                sentinel,
             )
-            self.reduce_row(partial, peers, rank, generation, row, tid, words)
             xs = unpack([words[i] for i in range(4)])
             self.collapse.finish_row(
                 xs, loaded, residual_out, layer_input, aux, eps, sSums, row, tid
             )
-            # Every thread has read the generation; advance it for the next call.
+            if owner != rank:
+                store_fragment(ga_addr, [sentinel] * 4)
+            # Every thread has read the generation and shared staging buffer.
             cute.arch.barrier()
             if tid == 0:
                 store_u32(
@@ -487,6 +624,7 @@ class TwoShotAllReduceFinalizePostCollapse(TwoShotAllReducePostCollapse):
         @cute.struct
         class Storage:
             sums: cute.struct.MemRange[Float32, self.collapse.warps]
+            sc: cute.struct.MemRange[Uint32, self.fragments * 4]
 
         self.kernel(
             routes,
@@ -536,15 +674,18 @@ class TwoShotAllReduceFinalizePostCollapse(TwoShotAllReducePostCollapse):
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(Storage)
         sSums = storage.sums.get_tensor(cute.make_layout(self.collapse.warps))
+        sSc = storage.sc.get_tensor(cute.make_layout(self.fragments * 4))
         ctas, _, _ = cute.arch.grid_dim()
         top_k = self.top_k
+        local = load_u64(peers + Int64(rank) * 8)
+        owner = tid // self.slice_fragments
+        owner_peer = load_u64(peers + Int64(owner) * 8)
+        frag_c = tid % self.slice_fragments
+        sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR)
         # Rows in increasing order, ``ctas`` apart (see the module docstring).
         while row < rows:
             generation_address = generations + Int64(row) * 4
             generation = load_s32(generation_address)
-            # The token's route rows (route t * top_k + k is row t's k-th),
-            # their weights and the shared row, then everything else the row
-            # reads, all before any of it is used.
             route_words = [
                 load_fragment(
                     routes
@@ -559,9 +700,6 @@ class TwoShotAllReduceFinalizePostCollapse(TwoShotAllReducePostCollapse):
             shared_words = load_fragment(
                 shared + (Int64(row) * self.fragments + tid) * FRAGMENT_BYTES
             )
-            loaded = self.collapse.load_row(
-                residual, post, comb, pre, pre_stride, weight, row, tid
-            )
             sums = unpack(route_words[0])
             sums = [value * scales[0] for value in sums]
             for k in cutlass.range_constexpr(1, top_k):
@@ -569,13 +707,33 @@ class TwoShotAllReduceFinalizePostCollapse(TwoShotAllReducePostCollapse):
                 sums = [fma(values[e], scales[k], sums[e]) for e in range(VEC)]
             shared_values = unpack(shared_words)
             partial = pack([sums[e] + shared_values[e] for e in range(VEC)])
+            self.scatter_coalesced(
+                partial, owner, owner_peer, rank, generation, row, tid, frag_c, sSc
+            )
+            loaded = self.collapse.load_row(
+                residual, post, comb, pre, pre_stride, weight, row, tid
+            )
             words = cute.make_rmem_tensor(cute.make_layout(4), Uint32)
-            self.reduce_row(partial, peers, rank, generation, row, tid, words)
+            ga_addr = self.reduce_gather_coalesced(
+                local,
+                owner,
+                owner_peer,
+                rank,
+                generation,
+                row,
+                tid,
+                frag_c,
+                sSc,
+                words,
+                sentinel,
+            )
             xs = unpack([words[i] for i in range(4)])
             self.collapse.finish_row(
                 xs, loaded, residual_out, layer_input, aux, eps, sSums, row, tid
             )
-            # Every thread has read the generation; advance it for the next call.
+            if owner != rank:
+                store_fragment(ga_addr, [sentinel] * 4)
+            # Every thread has read the generation and shared staging buffer.
             cute.arch.barrier()
             if tid == 0:
                 store_u32(
